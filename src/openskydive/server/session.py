@@ -5,6 +5,7 @@ import json
 import math
 import struct
 import sys
+import time
 import unicodedata
 import uuid
 from contextlib import AsyncExitStack
@@ -184,6 +185,14 @@ class Session:
         self.fresh_after = None
         self.capture = None
         self.transcription = None
+        # Push-to-talk partial transcripts: at most one background pass over
+        # the growing recording (local speech only), emitted as live.transcript
+        # while the user is still talking. `partial_gen` makes a result from an
+        # ended/stopped recording stale so it is never emitted.
+        self.partial = None
+        self.partial_text = ""
+        self.partial_gen = 0
+        self.partial_next_at = 0.0
         self.display = 0
         self.live = None
         # Set from session.create: the app the client aims input at, if any.
@@ -252,6 +261,76 @@ class Session:
         if self.ws is not None and payload:
             self.media_seq += 1
             await self.ws.send(HEADER.pack(kind, self.clock.now(), self.media_seq) + payload)
+
+    # ------------------------------------------------- push-to-talk partials
+    def _cancel_partial(self, *, reset=True):
+        """Stop the running partial pass and ignore any result already in
+        flight (a local model call finishes in its worker thread)."""
+        self.partial_gen += 1
+        job, self.partial = self.partial, None
+        if job is not None and not job.done() and job is not asyncio.current_task():
+            job.cancel()
+        if reset:
+            self.partial_text = ""
+            self.partial_next_at = 0.0
+
+    def _maybe_partial(self):
+        """Start a partial transcript pass for the growing recording.
+
+        Best effort and local speech only: a cloud speech service would upload
+        and bill the same audio every second. Spaced by `partial_every_s`, at
+        most one pass at a time, never while the final pass is running."""
+        cfg = self.cfg
+        try:
+            interval = float(getattr(cfg, "partial_every_s", 1.0))
+        except (TypeError, ValueError):
+            return
+        if interval <= 0 or not voice_stays_local(cfg):
+            return
+        if self.live is not None or self.audio_overflow:
+            return
+        if self.transcription is not None and not self.transcription.done():
+            return
+        if self.partial is not None and not self.partial.done():
+            return
+        now = time.monotonic()
+        if now < self.partial_next_at or len(self.audio) < 24000 * 2 * 0.5:
+            return
+        snapshot = bytes(self.audio)
+        if not heard_speech(snapshot, 24000):
+            self.partial_next_at = now + interval
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self.partial_next_at = now + interval
+        gen = self.partial_gen
+        self.partial = loop.create_task(self._partial_transcript(snapshot, gen, interval))
+
+    async def _partial_transcript(self, pcm, gen, interval):
+        t0, took = time.monotonic(), 0.0
+        try:
+            text = clean_transcript(await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000))
+            took = time.monotonic() - t0
+            if gen != self.partial_gen or self.live is not None or self.stopping:
+                return  # the recording ended, stopped or went Live while we ran
+            if self.transcription is not None and not self.transcription.done():
+                return  # the final pass has taken over
+            if not text or text == self.partial_text:
+                return
+            self.partial_text = text
+            await self.emit("live.transcript", role="user", text=text[-400:], final=False)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass  # best effort: the final pass reports real transcription errors
+        finally:
+            if self.partial is asyncio.current_task():
+                self.partial = None
+            # A slow CPU pass must not be followed immediately by another.
+            if took > interval and gen == self.partial_gen:
+                self.partial_next_at = max(self.partial_next_at, time.monotonic() + took)
 
     async def label(self, value):
         if value in ("Paused", "Listening"):
@@ -358,16 +437,21 @@ class Session:
         if kind == 2:
             if len(payload) % 2:
                 self.audio.clear()
+                self._cancel_partial()
                 raise ValueError("invalid PCM16")
             if self.audio_overflow:
                 return  # past the cap: dropped until input.audio.end, which says so
+            if not self.audio:
+                self._cancel_partial()  # a new recording: no stale partial from the last one
             if len(self.audio) + len(payload) > 24000 * 2 * MAX_TALK_S:
                 # Not an invalid event: the user just talked long. Nothing of
                 # this recording is transcribed or sent anywhere.
                 self.audio.clear()
+                self._cancel_partial()
                 self.audio_overflow = True
                 return
             self.audio.extend(payload)
+            self._maybe_partial()
             return
         if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
             raise ValueError("invalid frame kind or sequence")
@@ -423,6 +507,8 @@ class Session:
             if not text:
                 await self.emit("error", code="audio", message="No speech heard")
                 return
+            # The final transcript replaces any partial the client is showing.
+            await self.emit("live.transcript", role="user", text=text[-400:], final=True)
             if is_stop(text):
                 # "stop", "arrête", "توقف" ...: stop like Esc twice, even while
                 # a task runs (a new task would only be refused as busy).
@@ -470,6 +556,7 @@ class Session:
                             {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
                         )
             case "input.audio.end":
+                self._cancel_partial()  # the final transcription supersedes partials
                 if self.audio_overflow:
                     self.audio_overflow = False
                     self.audio.clear()
@@ -925,6 +1012,7 @@ class Session:
             raise ValueError("live session failed to start") from None
         self.live = agent
         self.audio.clear()
+        self._cancel_partial()
         self.audio_overflow = False
         await self.emit(
             "live.state",
@@ -1040,6 +1128,7 @@ class Session:
     async def stop(self, notify=True):
         self.stopping = True
         self.audio.clear()
+        self._cancel_partial()
         self.audio_overflow = False
         if self.live is not None:
             self.live.cancel_tools()

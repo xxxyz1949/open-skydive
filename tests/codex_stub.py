@@ -4,7 +4,8 @@ Speaks the parts of the CLI OpenSkydive uses: `features list`, `login status`,
 `mcp list --json`, and `app-server` (JSON-RPC over stdio, one JSON object per
 line). It refuses to run unless OpenSkydive's lockdown is on the wire: shell
 disabled on the command line, MCP servers disabled, and every thread
-read-only, never-approve, ephemeral, with exactly one dynamic tool.
+read-only, never-approve, ephemeral, with no tools (command lines stream as
+plain assistant text deltas).
 
 Environment:
   CODEX_STUB_LOG    JSONL file: argv and every message received
@@ -123,8 +124,7 @@ def locked_down(p):
         p.get("sandbox") == "read-only"
         and p.get("approvalPolicy") == "never"
         and p.get("ephemeral") is True
-        and len(tools) == 1
-        and tools[0].get("name") == "openskydive_commands"
+        and not tools
         and (p.get("config") or {}).get("web_search") == "disabled"
     )
 
@@ -234,40 +234,23 @@ def serve():
                     out({"method": "item/agentMessage/delta", "params": {**base, "itemId": "a1", "delta": chunk}})
             else:
                 lines = TURNS[min(turn_no - 1, len(TURNS) - 1)]
-                next_req += 1
                 out(
                     {
                         "method": "item/started",
-                        "params": {
-                            **base,
-                            "startedAtMs": 0,
-                            "item": {
-                                "type": "dynamicToolCall",
-                                "id": "d1",
-                                "tool": "openskydive_commands",
-                                "arguments": {"lines": lines},
-                                "status": "inProgress",
-                            },
-                        },
+                        "params": {**base, "startedAtMs": 0, "item": {"type": "agentMessage", "id": "a1", "text": ""}},
                     }
                 )
+                for line in lines:
+                    out({"method": "item/agentMessage/delta", "params": {**base, "itemId": "a1", "delta": line + "\n"}})
                 out(
                     {
-                        "id": next_req,
-                        "method": "item/tool/call",
+                        "method": "item/completed",
                         "params": {
                             **base,
-                            "callId": "call_1",
-                            "tool": "openskydive_commands",
-                            "arguments": {"lines": lines},
+                            "item": {"type": "agentMessage", "id": "a1", "text": "\n".join(lines) + "\n"},
                         },
                     }
                 )
-                while True:  # wait for OpenSkydive's answer to the tool call
-                    reply = read()
-                    if reply.get("id") == next_req and "method" not in reply:
-                        break
-                out({"method": "item/agentMessage/delta", "params": {**base, "itemId": "a1", "delta": "Queued."}})
             out(
                 {
                     "method": "thread/tokenUsage/updated",

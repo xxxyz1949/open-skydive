@@ -23,12 +23,13 @@ What OpenSkydive does and does not do here:
   is disabled for this process (the list must be read in full, and the running
   app-server must then report no MCP server on, or the provider stops), the sandbox is read-only, approvals are never
   granted, threads are ephemeral (not saved) and the working directory is an
-  empty folder. The model gets exactly one tool, `openskydive_commands`, which
-  hands OpenSkydive command lines back.
-- Lines from that tool are yielded as plain text, so they go through the same
-  LineParser, safety gate and mode (dry-run, background, drive) as every other
-  provider. If Codex starts any other tool, the turn is interrupted and the
-  step fails closed.
+  empty folder. The model gets no tools: it writes command lines as its reply.
+- Assistant text deltas (`item/agentMessage/delta`) are yielded as soon as
+  they arrive, so complete lines reach the brain's LineParser and run while the
+  model is still writing. They go through the same LineParser, safety gate and
+  mode (dry-run, background, drive) as every other provider. If Codex starts
+  any tool or asks for an approval, the turn is interrupted and the step fails
+  closed.
 
 Each `stream()` call is one ephemeral thread with one turn: the brain sends a
 fresh system prompt and context every turn, so no history is kept in Codex.
@@ -66,39 +67,11 @@ def _error_message(err: Any) -> str:
     return redact(raw)[:200]
 
 
-TOOL_NAME = "openskydive_commands"
-MAX_LINES_PER_CALL = 24
-MAX_LINE_CHARS = 2000
-
-TOOL_DESCRIPTION = (
-    "Hand OpenSkydive the next command lines to run on the user's Mac. Each string is one command in the "
-    'OpenSkydive grammar from your instructions (for example: press cmd+t, click 412 230, type "hello", '
-    'done "summary"). OpenSkydive checks every line with its safety gate before anything happens.'
-)
-TOOL_SPEC: dict[str, Any] = {
-    "type": "function",
-    "name": TOOL_NAME,
-    "description": TOOL_DESCRIPTION,
-    "inputSchema": {
-        "type": "object",
-        "properties": {
-            "lines": {
-                "type": "array",
-                "items": {"type": "string"},
-                "minItems": 1,
-                "maxItems": MAX_LINES_PER_CALL,
-                "description": "Command lines, in order, one command per string.",
-            }
-        },
-        "required": ["lines"],
-        "additionalProperties": False,
-    },
-}
-
-TOOL_PREAMBLE = (
-    "You are running inside OpenSkydive through the Codex CLI. You have exactly one tool, "
-    f"{TOOL_NAME}. Deliver this turn's command lines by calling {TOOL_NAME} once with all of them, "
-    "then end your turn. Do not write the commands as chat text and do not use any other tool.\n\n"
+STREAM_PREAMBLE = (
+    "You are running inside OpenSkydive through the Codex CLI. Write this turn's command lines "
+    "directly in your reply, one command per line, as soon as you decide each one: each complete "
+    "line is executed immediately while you keep writing. Do not wrap the lines in prose, numbering, "
+    "markdown or code fences, and do not use any tool.\n\n"
 )
 
 # Codex features turned off for the OpenSkydive process, when this Codex version
@@ -131,7 +104,7 @@ DISABLE_FEATURES = (
 REQUIRED_DISABLED = ("shell_tool",)
 # Thread items a OpenSkydive turn may contain. Anything else means Codex used a
 # tool it should not have: the turn is interrupted and the step fails.
-ALLOWED_ITEMS = {"userMessage", "agentMessage", "reasoning", "plan", "dynamicToolCall", "contextCompaction"}
+ALLOWED_ITEMS = {"userMessage", "agentMessage", "reasoning", "plan", "contextCompaction"}
 _BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 _V1_APPROVALS = {"execCommandApproval", "applyPatchApproval"}
 _V2_APPROVALS = {"item/commandExecution/requestApproval", "item/fileChange/requestApproval"}
@@ -627,7 +600,7 @@ class CodexClient:
             "initialize",
             {
                 "clientInfo": {"name": "openskydive", "title": "OpenSkydive", "version": __version__},
-                "capabilities": {"experimentalApi": True},  # needed for dynamicTools
+                "capabilities": {"experimentalApi": True},  # app-server fields we use are experimental
             },
             timeout=30,
         )
@@ -758,24 +731,6 @@ async def close_all() -> None:
 
 
 # ------------------------------------------------------------------------ provider
-def split_lines(raw: Any) -> list[str]:
-    """Tool arguments -> clean command lines (strings only, no blank lines, capped)."""
-    items = raw.get("lines") if isinstance(raw, dict) else raw
-    if isinstance(items, str):
-        items = [items]
-    if not isinstance(items, list):
-        return []
-    out: list[str] = []
-    for item in items[:MAX_LINES_PER_CALL]:
-        if not isinstance(item, str):
-            continue
-        for line in item.replace("\r", "\n").split("\n"):
-            line = line.strip()
-            if line:
-                out.append(line[:MAX_LINE_CHARS])
-    return out[:MAX_LINES_PER_CALL]
-
-
 def build_input(messages: Sequence[Message], images: Sequence[Frame]) -> tuple[str, list[dict]]:
     """(instructions, turn input). Images go inline as data URLs, never to disk."""
     system = "\n\n".join(m.content for m in messages if m.role == "system" and m.content)
@@ -788,7 +743,7 @@ def build_input(messages: Sequence[Message], images: Sequence[Frame]) -> tuple[s
     items.append(
         {"type": "text", "text": text or "Look at the screen and choose the next commands.", "text_elements": []}
     )
-    return TOOL_PREAMBLE + system, items
+    return STREAM_PREAMBLE + system, items
 
 
 class ChatGPTProvider:
@@ -845,7 +800,6 @@ class ChatGPTProvider:
             "sandbox": "read-only",
             "approvalPolicy": "never",
             "ephemeral": True,
-            "dynamicTools": [TOOL_SPEC],
             "config": {"web_search": "disabled"},
             "serviceName": "openskydive",
         }
@@ -876,7 +830,7 @@ class ChatGPTProvider:
         queue = client.subscribe(thread_id)
         turn_id = ""
         finished = False
-        sent_lines = 0
+        sent_chars = 0
         text: list[str] = []
         try:
             turn_params: dict[str, Any] = {"threadId": thread_id, "input": items}
@@ -906,42 +860,46 @@ class ChatGPTProvider:
                     )
                 method = msg.get("method")
                 params = msg.get("params") or {}
-                if "id" in msg:  # a request from Codex
-                    if method == "item/tool/call" and params.get("tool") == TOOL_NAME and not params.get("namespace"):
-                        lines = split_lines(params.get("arguments"))
-                        _log(f"tool call: {TOOL_NAME} lines={len(lines)}")
-                        await client.reply(
-                            msg,
-                            {
-                                "success": True,
-                                "contentItems": [
-                                    {
-                                        "type": "inputText",
-                                        "text": f"OpenSkydive received {len(lines)} line(s). Each one goes through its safety "
-                                        "gate; you will see the result in the next screenshot. End your turn now.",
-                                    }
-                                ],
-                            },
-                        )
-                        for line in lines:
-                            self.timing.mark_token()
-                            sent_lines += 1
-                            yield line + "\n"
-                        continue
+                if "id" in msg:  # a request from Codex: we allow no tools or approvals
                     await self._deny(client, msg)
                     raise ProviderError(
                         f"Codex asked for {method or 'a tool'}, which OpenSkydive does not allow; the step was stopped"
                     )
                 if method == "item/started":
                     kind = (params.get("item") or {}).get("type")
-                    tool = (params.get("item") or {}).get("tool")
-                    if kind not in ALLOWED_ITEMS or (kind == "dynamicToolCall" and tool != TOOL_NAME):
+                    if kind not in ALLOWED_ITEMS:
                         raise ProviderError(
                             f"Codex started a {kind} step, which OpenSkydive does not allow; the step was stopped"
                         )
                     _log(f"item/started: type={kind}")
                 elif method == "item/agentMessage/delta":
-                    text.append(str(params.get("delta") or ""))
+                    delta = str(params.get("delta") or "")
+                    if delta:
+                        text.append(delta)
+                        sent_chars += len(delta)
+                        if delta.strip():
+                            self.timing.mark_token()
+                        # Yield immediately: a complete line runs in the brain
+                        # while the model is still writing the next one.
+                        yield delta
+                        # Even when several notifications were already queued,
+                        # let the brain's dispatcher run before the next delta.
+                        await asyncio.sleep(0)
+                elif method == "item/completed":
+                    item = params.get("item") or {}
+                    if isinstance(item, dict) and item.get("type") == "agentMessage":
+                        # Backstop for a Codex that sent the whole message
+                        # without deltas: yield only what was not sent yet.
+                        full = str(item.get("text") or "")
+                        joined = "".join(text)
+                        if full.startswith(joined) and len(full) > len(joined):
+                            delta = full[len(joined) :]
+                            text.append(delta)
+                            sent_chars += len(delta)
+                            if delta.strip():
+                                self.timing.mark_token()
+                            yield delta
+                            await asyncio.sleep(0)
                 elif method == "thread/tokenUsage/updated":
                     last = (params.get("tokenUsage") or {}).get("last") or {}
                     self.timing.input_tokens = last.get("inputTokens", self.timing.input_tokens)
@@ -958,22 +916,16 @@ class ChatGPTProvider:
                     status = str(t.get("status") or "unknown")
                     _log(
                         f"turn completed: status={status} elapsed={(time.monotonic() - t_stream) * 1000:.0f}ms "
-                        f"lines={sent_lines} text_chars={sum(len(s) for s in text)} "
+                        f"text_chars={sent_chars} "
                         f"in={self.timing.input_tokens} out={self.timing.output_tokens}"
                     )
                     if status == "failed":
                         raise ProviderError(f"Codex turn failed: {_error_message(t.get('error'))}")
                     break
-            if not sent_lines and "".join(text).strip():
-                # The model wrote its lines as chat text: the parser and the
-                # safety gate decide what they are, as for any text provider.
-                _log(f"turn returned chat text without tool call ({sum(len(s) for s in text)} chars)")
-                self.timing.mark_token()
-                yield "".join(text).strip() + "\n"
         except TimeoutError as exc:
             _log(
                 f"turn timeout after {self.turn_timeout_s:.0f}s "
-                f"(lines={sent_lines} text_chars={sum(len(s) for s in text)})"
+                f"(text_chars={sent_chars})"
             )
             raise ProviderError(f"the Codex turn took longer than {self.turn_timeout_s:.0f} s") from exc
         finally:

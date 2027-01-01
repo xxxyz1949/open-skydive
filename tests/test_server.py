@@ -106,6 +106,67 @@ def test_streaming_and_audio(monkeypatch):
     asyncio.run(run())
 
 
+def test_push_to_talk_streams_partial_transcripts_then_final(monkeypatch):
+    """While the user is still talking, local STT over the growing buffer emits
+    live.transcript(final=False); input.audio.end still produces the final one."""
+    from openskydive.audio import FakeSTT
+    from openskydive.server import session as session_mod
+
+    monkeypatch.setattr(session_mod, "make_stt", lambda spec, cfg: FakeSTT("open the notes"))
+    monkeypatch.setattr(session_mod, "voice_stays_local", lambda cfg: True)
+
+    async def run():
+        async with client() as (ws, s):
+            s.cfg.partial_every_s = 0.12
+            started = []
+
+            async def fake_start(text, **kw):
+                started.append(text)
+                return dict(task_id=1, state="active", title=text)
+
+            s.start = fake_start
+            transcripts = []
+
+            async def read():
+                async with asyncio.timeout(4):
+                    while not any(t["final"] for t in transcripts):
+                        ev = json.loads(await ws.recv())
+                        if ev["type"] == "live.transcript":
+                            transcripts.append(ev["data"])
+
+            reader = asyncio.create_task(read())
+            chunk = b"\x00\x10\x00\xf0" * 1200  # 0.1 s at 24 kHz, audible
+            for i in range(12):  # 1.2 s of speech, sent in real-time chunks
+                await ws.send(HEADER.pack(2, 0.1, i + 1) + chunk)
+                await asyncio.sleep(0.06)
+            await send(ws, "input.audio.end")
+            await reader
+            for _ in range(100):
+                if started:
+                    break
+                await asyncio.sleep(0.01)
+            return transcripts, started
+
+    transcripts, started = asyncio.run(run())
+    partials = [t["text"] for t in transcripts if not t["final"]]
+    finals = [t for t in transcripts if t["final"]]
+    assert len(partials) >= 2 and partials == sorted(set(partials), key=partials.index)
+    assert all(t["role"] == "user" for t in transcripts)
+    assert partials[0] != "open the notes"  # grew with the audio
+    assert finals == [dict(role="user", text="open the notes", final=True)]
+    assert started == ["open the notes"]
+
+
+def test_partial_transcripts_never_upload_to_a_cloud_stt():
+    async def run():
+        s = Session(Config(stt="openai:gpt-4o-mini-transcribe", provider="fake:demo", decider="local"))
+        s.audio.extend(b"\x00\x10\x00\xf0" * 6000)  # 1 s of audible PCM16
+        s._maybe_partial()
+        return s.partial
+
+    assert asyncio.run(run()) is None
+
+
 def test_nack_stops_pending_and_requires_fresh_frame():
     async def run():
         async with client() as (ws, s):

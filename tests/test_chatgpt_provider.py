@@ -427,22 +427,14 @@ def test_codex_gets_a_trimmed_environment_and_no_api_keys(codex, monkeypatch):
         assert e["cwd"] in (str(Path.home().resolve()), str((codex.home / "data" / "chatgpt-workdir").resolve()))
 
 
-def test_tool_lines_are_cleaned_and_capped():
-    assert chatgpt.split_lines({"lines": ["press cmd+t", " ", 3, "a\nb", "  wait 10  "]}) == [
-        "press cmd+t",
-        "a",
-        "b",
-        "wait 10",
-    ]
-    assert chatgpt.split_lines({"lines": 'done "x"'}) == ['done "x"']
-    assert chatgpt.split_lines({"nope": 1}) == [] and chatgpt.split_lines(None) == []
-    assert len(chatgpt.split_lines({"lines": ["wait 1"] * 100})) == chatgpt.MAX_LINES_PER_CALL
-    assert len(chatgpt.split_lines({"lines": ["x" * 5000]})[0]) == chatgpt.MAX_LINE_CHARS
+def test_stream_preamble_asks_for_plain_command_lines():
+    p = chatgpt.STREAM_PREAMBLE.lower()
+    assert "one command per line" in p and "executed immediately" in p and "do not use any tool" in p
 
 
 def test_input_keeps_images_in_memory_and_prompt_in_instructions():
     instructions, items = chatgpt.build_input(MSGS, [FRAME])
-    assert instructions.startswith(chatgpt.TOOL_PREAMBLE) and instructions.endswith("SYSTEM PROMPT")
+    assert instructions.startswith(chatgpt.STREAM_PREAMBLE) and instructions.endswith("SYSTEM PROMPT")
     assert items[0] == {"type": "image", "url": FRAME.data_url()}  # a data URL: no screenshot file on disk
     assert items[1]["type"] == "text" and items[1]["text"] == "Task: open a new Safari tab"
 
@@ -504,36 +496,114 @@ def note(method, **params):
     return {"method": method, "params": {"threadId": "T", "turnId": "U", **params}}
 
 
-def test_tool_call_lines_stream_out_and_codex_gets_an_answer():
+def test_agent_text_deltas_stream_before_turn_completes():
+    release = asyncio.Event()
+
     async def turn(t):
-        await t.from_codex.put(note("item/started", item={"type": "reasoning", "id": "r"}))
+        await t.from_codex.put(note("item/started", item={"type": "agentMessage", "id": "a"}))
+        await t.from_codex.put(note("item/agentMessage/delta", itemId="a", delta="press cmd+t\n"))
+        await release.wait()  # the second line only arrives after the first was consumed
+        await t.from_codex.put(note("item/agentMessage/delta", itemId="a", delta='done "ok"\n'))
+        await t.from_codex.put(note("turn/completed", turn={"id": "U", "status": "completed"}))
+
+    async def consume(p):
+        chunks = []
+
+        async def read():
+            async for chunk in p.stream(MSGS, images=[FRAME]):
+                chunks.append(chunk)
+                if len(chunks) == 1:
+                    release.set()
+
+        await asyncio.wait_for(read(), 2)
+        return chunks
+
+    chunks, t = run_memory(turn, consume)
+    assert chunks == ["press cmd+t\n", 'done "ok"\n']
+    start = next(m for m in t.sent if m.get("method") == "thread/start")["params"]
+    assert start["sandbox"] == "read-only" and start["approvalPolicy"] == "never" and start["ephemeral"] is True
+    assert not start.get("dynamicTools")  # no tools: the model streams lines as assistant text
+    init = next(m for m in t.sent if m.get("method") == "initialize")["params"]
+    assert init["capabilities"] == {"experimentalApi": True}
+    assert not any(m.get("method") == "turn/interrupt" for m in t.sent)  # completed turns are not interrupted
+
+
+def test_completed_agent_message_without_deltas_is_still_yielded():
+    async def turn(t):
         await t.from_codex.put(
-            {
-                "id": 7,
-                **note(
-                    "item/tool/call",
-                    callId="c",
-                    tool="openskydive_commands",
-                    arguments={"lines": ["press cmd+t", 'done "ok"']},
-                ),
-            }
+            note("item/completed", item={"type": "agentMessage", "id": "a", "text": "click 1 2\ndone \"ok\"\n"})
         )
-        await t.from_codex.put(note("item/agentMessage/delta", itemId="a", delta="All queued."))
         await t.from_codex.put(note("turn/completed", turn={"id": "U", "status": "completed"}))
 
     async def consume(p):
         return [c async for c in p.stream(MSGS, images=[FRAME])]
 
-    chunks, t = run_memory(turn, consume)
-    assert chunks == ["press cmd+t\n", 'done "ok"\n']  # the chat text after the tool call is not a command
-    answer = next(m for m in t.sent if m.get("id") == 7)
-    assert answer["result"]["success"] is True and answer["result"]["contentItems"][0]["type"] == "inputText"
-    start = next(m for m in t.sent if m.get("method") == "thread/start")["params"]
-    assert start["sandbox"] == "read-only" and start["approvalPolicy"] == "never" and start["ephemeral"] is True
-    assert [tool["name"] for tool in start["dynamicTools"]] == ["openskydive_commands"]
-    init = next(m for m in t.sent if m.get("method") == "initialize")["params"]
-    assert init["capabilities"] == {"experimentalApi": True}
-    assert not any(m.get("method") == "turn/interrupt" for m in t.sent)  # completed turns are not interrupted
+    chunks, _ = run_memory(turn, consume)
+    assert chunks == ['click 1 2\ndone "ok"\n']
+
+
+def test_brain_dispatches_a_streamed_chatgpt_line_before_the_turn_ends():
+    """A complete line runs as soon as its delta arrives, while Codex is still
+    generating the rest of the turn."""
+    from openskydive.act.executor import Executor
+    from openskydive.act.quartz import DryRunBackend
+    from openskydive.brain import Brain, BrainConfig
+    from openskydive.capture.ring import FrameRing
+    from openskydive.clock import SessionClock
+    from openskydive.decide.fake import FakeDecider
+    from openskydive.safety.gate import SafetyGate
+    from openskydive.safety.killswitch import KillSwitch
+
+    release = asyncio.Event()
+
+    async def on_turn(t):
+        await t.from_codex.put(note("item/agentMessage/delta", itemId="a", delta="click 10 10\n"))
+        await release.wait()  # Codex is still writing the rest of the turn
+        await t.from_codex.put(note("item/agentMessage/delta", itemId="a", delta='done "ok"\n'))
+        await t.from_codex.put(note("turn/completed", turn={"id": "U", "status": "completed"}))
+
+    async def scenario():
+        t = MemoryTransport()
+        peer = asyncio.create_task(fake_codex(t, on_turn))
+        clock = SessionClock()
+        ring = FrameRing()
+        ring.push(Frame(b"\xff\xd8jpeg", 1280, 831, clock.now()))
+        backend = DryRunBackend()
+        ks = KillSwitch()
+        decider = FakeDecider({"risk": 0, "step_done": 0.9})
+        provider = chatgpt.ChatGPTProvider("", argv=["codex", "app-server"], transport_factory=lambda argv, cwd: t)
+        brain = Brain(
+            provider=provider,
+            decider=decider,
+            ring=ring,
+            executor=Executor(backend, clock, ks),
+            gate=SafetyGate(decider),
+            clock=clock,
+            killswitch=ks,
+            config=BrainConfig(max_turns=1),
+            printer=lambda _: None,
+        )
+        job = asyncio.create_task(brain.run("t"))
+        try:
+            for _ in range(100):
+                if any(e.kind == "mouse_down" for e in backend.posted):
+                    break
+                await asyncio.sleep(0.01)
+            assert any(e.kind == "mouse_down" for e in backend.posted)
+            assert not job.done()  # turn/completed has not arrived yet
+            release.set()
+            result = await asyncio.wait_for(job, 2)
+            assert result.status == "done"
+        finally:
+            release.set()
+            if not job.done():
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
+            peer.cancel()
+            await asyncio.gather(peer, return_exceptions=True)
+            await chatgpt.close_all()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize(
@@ -543,6 +613,7 @@ def test_tool_call_lines_stream_out_and_codex_gets_an_answer():
         {"type": "webSearch", "id": "w", "query": "x"},
         {"type": "mcpToolCall", "id": "m", "server": "s", "tool": "t"},
         {"type": "dynamicToolCall", "id": "d", "tool": "something_else"},
+        {"type": "dynamicToolCall", "id": "d", "tool": "openskydive_commands"},
     ],
 )
 def test_any_other_tool_stops_the_step_and_interrupts_codex(item):
@@ -576,12 +647,7 @@ def test_stopping_mid_turn_interrupts_codex():
     """Esc twice cancels the brain's task while Codex is still thinking."""
 
     async def turn(t):
-        await t.from_codex.put(
-            {
-                "id": 7,
-                **note("item/tool/call", callId="c", tool="openskydive_commands", arguments={"lines": ["press cmd+t"]}),
-            }
-        )
+        await t.from_codex.put(note("item/agentMessage/delta", itemId="a", delta="press cmd+t\n"))
 
     async def consume(p):
         gen = p.stream(MSGS)
@@ -633,7 +699,8 @@ def test_shell_attempt_from_stub_fails_closed(codex, monkeypatch):
 
 def test_lines_written_as_text_still_go_to_the_parser(codex, monkeypatch):
     codex.mode("text")
-    assert collect(provider_for(codex)) == 'press cmd+t\ndone "typed as text"\n'
+    # Raw deltas are yielded unchanged; the brain's parser flushes the last line.
+    assert collect(provider_for(codex)) == 'press cmd+t\ndone "typed as text"'
 
 
 def test_a_hung_turn_times_out_and_is_interrupted(codex, monkeypatch):
@@ -679,8 +746,8 @@ async def send(ws, kind, **data):
 
 def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
     """The done check: speech-free text task -> OpenSkydive brain -> chatgpt: provider ->
-    stub Codex app-server -> openskydive_commands tool -> safety gate -> dry-run
-    command for the FixtureApp client, acknowledged, task done."""
+    stub Codex app-server -> streamed assistant command lines -> safety gate ->
+    dry-run command for the FixtureApp client, acknowledged, task done."""
     cfg = Config(provider="chatgpt:", decider="local", codex_bin=codex.exe, data_dir=str(codex.home / "data"))
 
     async def run():
@@ -732,7 +799,7 @@ def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
     assert created.get("mode", "dry-run") == "dry-run"
     sent = [e["in"] for e in codex.entries() if "in" in e]
     tool_answers = [m for m in sent if "result" in m and "contentItems" in m["result"]]
-    assert len(tool_answers) == 1
+    assert tool_answers == []  # no tool calls: lines stream as assistant text
     print(
         f"\nDONE CHECK: {len(cmds)} dry-run command(s) {[c['line'] for c in cmds]}, "
         f"{len(safety)} safety check(s) allow, final state {final['state']}"
@@ -751,17 +818,8 @@ def test_retriable_codex_error_is_logged_and_redacted_without_stopping_turn(caps
                 error={"message": f"retrying after upstream 503 with key {secret}"},
             )
         )
-        await t.from_codex.put(
-            {
-                "id": 7,
-                **note(
-                    "item/tool/call",
-                    callId="c",
-                    tool="openskydive_commands",
-                    arguments={"lines": ['say "2"', 'done "answered"']},
-                ),
-            }
-        )
+        await t.from_codex.put(note("item/agentMessage/delta", itemId="a", delta='say "2"\n'))
+        await t.from_codex.put(note("item/agentMessage/delta", itemId="a", delta='done "answered"\n'))
         await t.from_codex.put(note("turn/completed", turn={"id": "U", "status": "completed"}))
 
     async def consume(p):
