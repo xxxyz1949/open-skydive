@@ -49,6 +49,17 @@ impl Portal {
             .method_timeout(CALL_TIMEOUT)
             .build()
             .map_err(e)?;
+        // xdg-desktop-portal >= 1.21: a host app claims an app id on this
+        // connection before any portal call; GlobalShortcuts refuses an empty
+        // one ("An app id is required"). Best effort: older portals lack the
+        // Registry interface.
+        let _ = conn.call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.host.portal.Registry"),
+            "Register",
+            &("ai.openskydive.App", std::collections::HashMap::<String, zbus::zvariant::Value>::new()),
+        );
         Ok(Portal { conn, tokens: 0 })
     }
 

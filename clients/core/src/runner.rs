@@ -27,6 +27,12 @@ pub struct Args {
     pub private: Option<String>,
     pub fake: bool,
     pub seconds: u64,
+    /// Explicit consent to post real input (drive mode).
+    pub consent_drive: bool,
+    /// Approve every confirmation the brain asks for.
+    pub auto_approve: bool,
+    /// Voice mode: talk shortcut + microphone instead of a typed --text task.
+    pub voice: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -37,6 +43,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         private: None,
         fake: false,
         seconds: 30,
+        consent_drive: false,
+        auto_approve: false,
+        voice: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -48,26 +57,26 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
+            "--consent-drive" => a.consent_drive = true,
+            "--auto-approve" => a.auto_approve = true,
+            "--voice" => a.voice = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    // Drive needs an explicit consent flag; the flag is the user's consent,
+    // the OS side (RemoteDesktop portal) still asks once more on Wayland.
+    if a.mode == Mode::Drive && !a.consent_drive {
+        return Err("drive mode needs --consent-drive (explicit consent to post real input)".into());
+    }
+    if a.voice && a.text.is_some() {
+        return Err("--voice replaces --text; pass one or the other".into());
     }
     Ok(a)
 }
 
 pub const USAGE: &str =
-    "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
+    "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--consent-drive] [--auto-approve] [--voice]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -148,6 +157,10 @@ pub fn run_with_memory(
 ) -> Result<Vec<String>, String> {
     let mut cfg = ClientConfig::new(client_name);
     cfg.mode = a.mode;
+    cfg.drive_consent = a.consent_drive;
+    if a.auto_approve {
+        cfg.confirm = crate::safety::ConfirmPolicy::Approve;
+    }
     if let Some(name) = &a.private {
         cfg.scope = CaptureScope::Private {
             display: 1,
@@ -228,6 +241,11 @@ mod tests {
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        let consented = parse_args(&s(&["--mode", "drive", "--consent-drive", "--auto-approve"])).unwrap();
+        assert!(consented.consent_drive && consented.auto_approve && consented.mode == Mode::Drive);
+        assert!(parse_args(&s(&["--consent-drive"])).unwrap().mode == Mode::DryRun);
+        assert!(parse_args(&s(&["--mode", "--consent-drive"])).is_err());
+        assert!(parse_args(&s(&["--voice", "--text", "hi"])).is_err());
         assert!(parse_args(&s(&["--mode"])).is_err());
         assert!(parse_args(&s(&["--bogus"])).is_err());
         assert_eq!(

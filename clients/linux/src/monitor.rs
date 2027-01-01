@@ -13,6 +13,8 @@
 //! The OS side runs on its own thread and sends here through a channel.
 
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use openskydive_client_core::safety::{EVENT_TAG, UserEvent, UserEventKind};
@@ -48,9 +50,12 @@ pub fn is_xtest_device(name: &str) -> bool {
     name.contains("XTEST")
 }
 
-/// Shortcut id bound through the GlobalShortcuts portal.
+/// Shortcut ids bound through the GlobalShortcuts portal.
 pub const STOP_SHORTCUT_ID: &str = "openskydive-stop";
-pub const STOP_SHORTCUT_TRIGGER: &str = "LOGO+Escape";
+pub const STOP_SHORTCUT_TRIGGER: &str = "CTRL+Escape";
+/// Voice mode: toggle listening for the next spoken instruction.
+pub const TALK_SHORTCUT_ID: &str = "openskydive-talk";
+pub const TALK_SHORTCUT_TRIGGER: &str = "Ctrl+Space";
 
 /// What the OS side sends to the session.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,10 +65,18 @@ pub enum Signal {
     User(UserEvent),
     /// The stop shortcut: stop everything at once.
     Stop,
+    /// The talk shortcut (voice mode): arm or end the next utterance.
+    Talk,
 }
 
 pub fn shortcut_activated(id: &str) -> Option<Signal> {
-    (id == STOP_SHORTCUT_ID).then_some(Signal::Stop)
+    if id == STOP_SHORTCUT_ID {
+        Some(Signal::Stop)
+    } else if id == TALK_SHORTCUT_ID {
+        Some(Signal::Talk)
+    } else {
+        None
+    }
 }
 
 /// The stop shortcut only counts when the compositor says which keys trigger
@@ -97,6 +110,8 @@ pub struct ChannelMonitor {
     rx: Receiver<Signal>,
     start: Instant,
     dead: bool,
+    /// Talk shortcut activations seen (never lost while the session polls).
+    talk: Arc<AtomicUsize>,
     /// `idle()` keeps its own sender, so the channel never disconnects.
     _keep: Option<Sender<Signal>>,
 }
@@ -109,10 +124,16 @@ impl ChannelMonitor {
                 rx,
                 start: Instant::now(),
                 dead: false,
+                talk: Arc::new(AtomicUsize::new(0)),
                 _keep: None,
             },
             tx,
         )
+    }
+
+    /// Counts talk shortcut activations drained so far (voice mode).
+    pub fn talk_handle(&self) -> Arc<AtomicUsize> {
+        self.talk.clone()
     }
 
     /// A monitor with no OS side, for modes that post nothing (dry-run,
@@ -124,6 +145,7 @@ impl ChannelMonitor {
             rx,
             start: Instant::now(),
             dead: false,
+            talk: Arc::new(AtomicUsize::new(0)),
             _keep: Some(tx),
         }
     }
@@ -135,6 +157,9 @@ impl ChannelMonitor {
             match self.rx.try_recv() {
                 Ok(Signal::User(e)) => out.push(e),
                 Ok(Signal::Stop) => out.extend(stop_events(self.start.elapsed().as_secs_f64())),
+                Ok(Signal::Talk) => {
+                    self.talk.fetch_add(1, Ordering::SeqCst);
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     if !self.dead {

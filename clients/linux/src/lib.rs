@@ -28,6 +28,7 @@
 //! mapping, portal parsing) are pure and tested on any OS.
 
 pub mod atspi;
+pub mod audio;
 pub mod ax;
 pub mod display;
 pub mod input;
@@ -37,6 +38,7 @@ pub mod pixels;
 pub mod portal;
 pub mod proc;
 pub mod target;
+pub mod voice;
 pub mod windows;
 
 #[cfg(target_os = "linux")]
@@ -94,6 +96,9 @@ pub fn require_monitor(mode: Mode, monitor: Option<ChannelMonitor>) -> Result<Ch
 
 /// Run against the brain with the real Linux backends.
 pub fn run_real(a: &Args) -> Result<Vec<String>, String> {
+    if a.voice {
+        return voice::run(a);
+    }
     let real = real_backends(a.mode, a.private.as_deref())?;
     let monitor = require_monitor(a.mode, real.monitor)?;
     let hooks = RunHooks {
@@ -122,6 +127,10 @@ pub fn main() -> i32 {
         }
     };
     let result = if a.fake {
+        if a.voice {
+            eprintln!("voice mode needs the real Linux backends (drop --fake)");
+            return 2;
+        }
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
         runner::run(CLIENT_NAME, &a, backends)
     } else {
