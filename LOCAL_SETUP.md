@@ -29,7 +29,7 @@ agent's spoken answer (`Skydive: ...`), errors and "正在听…".
 
 - `openskydive-brain.service` (systemd --user): `openskydive serve` on
   ws://127.0.0.1:8765 with `~/.config/openskydive/config.toml`:
-  `provider = "chatgpt:"` (your signed-in Codex CLI, ChatGPT plan),
+  `provider = "deepseek:deepseek-flash"` (DeepSeek API, vision-capable, ~0.5 s TTFT; key in `~/.config/openskydive/env` as DEEPSEEK_API_KEY, loaded by the unit EnvironmentFile). `chatgpt:` (Codex CLI) remains available as a drop-in alternative,
   `decider = "local"`, `stt = "parakeet:v3"`.
   Run logs: `~/open-skydive/runs/` (JSONL).
 - `openskydive-hotkey.service` (systemd --user): `~/.local/bin/skydive-hotkey`
