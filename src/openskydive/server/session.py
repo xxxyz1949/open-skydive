@@ -332,10 +332,10 @@ class Session:
             if took > interval and gen == self.partial_gen:
                 self.partial_next_at = max(self.partial_next_at, time.monotonic() + took)
 
-    async def label(self, value):
+    async def label(self, value, force=False):
         if value in ("Paused", "Listening"):
             self.held.clear()
-        if value != self.status:
+        if force or value != self.status:
             self.status = value
             await self.emit("computer.label.updated", label=value)
 
@@ -515,6 +515,11 @@ class Session:
                 await self.stop()
                 return
             if not self.guard_tripped():
+                # Barge-in: a new spoken request while a task is running
+                # replaces it (Skydive-style redirect), after cancelling the
+                # old task and its in-flight planner/inputs.
+                if self.job is not None and not self.job.done():
+                    await self.stop()
                 await self.start(text, user=True)  # spoken by the user
         except MissingSTTKey as exc:
             self.last_error = str(exc)
@@ -1143,7 +1148,9 @@ class Session:
             self.current = None
         self.stopping = False
         if notify:
-            await self.label("Paused")
+            # Always announce Paused: a second stop word while already
+            # Paused must still resolve the client's pending transcription.
+            await self.label("Paused", force=True)
             await self.publish_tasks()
 
     async def close(self):

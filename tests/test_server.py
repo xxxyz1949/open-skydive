@@ -157,6 +157,145 @@ def test_push_to_talk_streams_partial_transcripts_then_final(monkeypatch):
     assert started == ["open the notes"]
 
 
+def test_barge_in_stop_word_stops_running_task(monkeypatch):
+    """Saying "stop" while a task is running cancels it and emits stopped."""
+    from openskydive.audio import FakeSTT
+    from openskydive.server import session as session_mod
+
+    ready = asyncio.Event()
+
+    class Planner(FakeProvider):
+        async def stream(self, messages, **kw):
+            self.calls.append({"messages": messages, "images": 0})
+            yield "click 4 6\n"
+            await ready.wait()
+            yield 'done "should not finish"'
+
+    planner = Planner()
+    stt = FakeSTT("stop")
+    monkeypatch.setattr(session_mod, "make_stt", lambda spec, cfg: stt)
+    monkeypatch.setattr("openskydive.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "input.text.append", text="long task")
+            await until(ws, "task.updated", state="active", title="long task")
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            task_id = s.current
+            assert task_id is not None and not s.job.done()
+
+            await ws.send(HEADER.pack(2, 0.1, 1) + b"\x00\x10\x00\xf0" * 40)
+            await send(ws, "input.audio.end")
+            await until(ws, "computer.label.updated", label="Paused")
+            stopped = await until(ws, "task.updated", state="stopped")
+            assert stopped["task_id"] == task_id
+            await asyncio.sleep(0.1)
+            assert s.current is None and s.job.done()
+            assert [t.title for t in s.tasks.list()] == ["long task"]
+            assert len(planner.calls) == 1
+            ready.set()
+            # The cancelled planner never yields its done line; nothing else
+            # should start or finish.
+            await asyncio.sleep(0.05)
+            assert [t.status for t in s.tasks.list()] == ["done"]
+
+    asyncio.run(run())
+
+
+def test_barge_in_new_instruction_replaces_running_task(monkeypatch):
+    """A new spoken request while a task is running stops the old task and
+    starts the new one with the transcribed text."""
+    from openskydive.audio import FakeSTT
+    from openskydive.server import session as session_mod
+
+    class Planner(FakeProvider):
+        async def stream(self, messages, **kw):
+            self.calls.append({"messages": messages, "images": 0})
+            if len(self.calls) == 1:
+                yield "click 4 6\n"
+                await asyncio.Event().wait()  # running until replaced/cancelled
+            else:
+                yield 'done "replacement done"\n'
+
+    planner = Planner()
+    stt = FakeSTT("search the notes")
+    monkeypatch.setattr(session_mod, "make_stt", lambda spec, cfg: stt)
+    monkeypatch.setattr("openskydive.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "input.text.append", text="first task")
+            await until(ws, "task.updated", state="active", title="first task")
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            old_id = s.current
+            assert old_id is not None and not s.job.done()
+
+            # One second of audible speech so FakeSTT returns all three words.
+            await ws.send(HEADER.pack(2, 0.1, 1) + b"\x00\x10\x00\xf0" * 12000)
+            await send(ws, "input.audio.end")
+            await until(ws, "task.updated", state="stopped", title="first task")
+            # The replaced task waits for a fresh frame (stop sets fresh_after).
+            await asyncio.sleep(0.02)
+            await ws.send(frame(18))
+            await until(ws, "task.updated", state="active", title="search the notes")
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            done = await until(ws, "task.updated", state="done", title="search the notes")
+            assert done["title"] == "search the notes"
+            assert s.current is None and s.job.done()
+            rows = s.tasks.list()
+            assert [t.title for t in rows] == ["first task", "search the notes"]
+            assert old_id in s.stopped and rows[1].id not in s.stopped
+            assert len(planner.calls) == 2
+            assert planner.calls[1]["messages"][1].content.startswith("Task: search the notes")
+
+    asyncio.run(run())
+
+
+def test_barge_in_noise_during_task_does_not_stop_it(monkeypatch):
+    """Noise during a running task reports "No speech heard" but the task
+    keeps running and can still finish."""
+    from openskydive.audio import FakeSTT
+    from openskydive.server import session as session_mod
+
+    ready = asyncio.Event()
+
+    class Planner(FakeProvider):
+        async def stream(self, messages, **kw):
+            self.calls.append({"messages": messages, "images": 0})
+            yield "click 4 6\n"
+            await ready.wait()
+            yield 'done "ok"\n'
+
+    planner = Planner()
+    stt = FakeSTT("[BLANK_AUDIO]")
+    monkeypatch.setattr(session_mod, "make_stt", lambda spec, cfg: stt)
+    monkeypatch.setattr("openskydive.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "input.text.append", text="running task")
+            await until(ws, "task.updated", state="active", title="running task")
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            task_id = s.current
+            assert task_id is not None and not s.job.done()
+
+            await ws.send(HEADER.pack(2, 0.1, 1) + b"\x00\x10\x00\xf0" * 40)
+            await send(ws, "input.audio.end")
+            await until(ws, "error", code="audio", message="No speech heard")
+            await asyncio.sleep(0.1)
+            assert s.current == task_id and not s.job.done()
+            assert s.tasks.get(task_id).status == "active"
+            assert [t.title for t in s.tasks.list()] == ["running task"]
+            assert len(planner.calls) == 1
+
+            ready.set()
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await until(ws, "task.updated", state="done", title="running task")
+            assert s.current is None and s.job.done()
+
+    asyncio.run(run())
+
+
 def test_partial_transcripts_never_upload_to_a_cloud_stt():
     async def run():
         s = Session(Config(stt="openai:gpt-4o-mini-transcribe", provider="fake:demo", decider="local"))

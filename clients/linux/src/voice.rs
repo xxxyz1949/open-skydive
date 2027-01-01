@@ -119,6 +119,7 @@ impl Status {
 
     fn error(&mut self, message: &str) {
         self.error = Some(message.to_string());
+        self.partial = None;
         self.flush();
     }
 
@@ -360,7 +361,9 @@ pub fn run(a: &Args) -> Result<Vec<String>, String> {
     let started = Instant::now();
     let mut pre: Vec<Vec<u8>> = Vec::new();
     let mut armed = true; // the launcher started this session to listen
-    let mut busy = false; // transcription or task in flight
+    let mut transcribing = false; // a sent utterance is being transcribed
+    let mut task_running = false; // the brain reported an active task
+    let mut current_task: Option<serde_json::Value> = None;
     let fifo_talk = spawn_talk_fifo(&home);
     let mut seen_talk = talk.load(Ordering::SeqCst) + fifo_talk.load(Ordering::SeqCst);
     let mut last_frame = Instant::now();
@@ -383,21 +386,37 @@ pub fn run(a: &Args) -> Result<Vec<String>, String> {
         let n = talk.load(Ordering::SeqCst) + fifo_talk.load(Ordering::SeqCst);
         if n != seen_talk {
             seen_talk = n;
-            if busy {
-                eprintln!("a task is running; Ctrl+Esc stops it");
+            if transcribing {
+                eprintln!("transcribing…");
             } else if !armed {
                 armed = true;
                 pre.clear();
-                status.set_state("listening");
-                eprintln!("listening: speak now");
+                if task_running {
+                    // Resume barge-in listening while the task keeps working.
+                    status.set_state("working");
+                    eprintln!("barge-in listening: speak now");
+                } else {
+                    status.set_state("listening");
+                    eprintln!("listening: speak now");
+                }
             } else if vad.speaking() {
                 vad.force_end();
                 c.send_audio_end()?;
                 armed = false;
-                busy = true;
+                transcribing = true;
                 pre.clear();
-                status.set_state("transcribing");
-                eprintln!("transcribing…");
+                if task_running {
+                    eprintln!("transcribing…");
+                } else {
+                    status.set_state("transcribing");
+                    eprintln!("transcribing…");
+                }
+            } else if task_running {
+                // Pause barge-in listening; the task keeps running.
+                armed = false;
+                pre.clear();
+                status.set_state("paused");
+                eprintln!("barge-in listening paused; press the talk shortcut to resume");
             } else {
                 armed = false;
                 pre.clear();
@@ -406,7 +425,8 @@ pub fn run(a: &Args) -> Result<Vec<String>, String> {
             }
         }
 
-        // Microphone chunks -> VAD -> AudioIn frames.
+        // Microphone chunks -> VAD -> AudioIn frames. While a task runs the
+        // mic stays armed so the user can talk over it (barge-in).
         loop {
             let chunk = if !mic.first.is_empty() {
                 mic.first.remove(0)
@@ -432,18 +452,27 @@ pub fn run(a: &Args) -> Result<Vec<String>, String> {
                         c.send_audio(&p)?;
                     }
                     c.send_audio(&chunk)?;
-                    status.set_state("hearing");
-                    eprintln!("hearing you…");
+                    if task_running {
+                        // Keep state "working"; partials fill status.partial.
+                        eprintln!("hearing you… (barge-in)");
+                    } else {
+                        status.set_state("hearing");
+                        eprintln!("hearing you…");
+                    }
                 }
                 VadEvent::Speech => c.send_audio(&chunk)?,
                 VadEvent::SpeechEnd => {
                     c.send_audio(&chunk)?;
                     c.send_audio_end()?;
                     armed = false;
-                    busy = true;
+                    transcribing = true;
                     pre.clear();
-                    status.set_state("transcribing");
-                    eprintln!("transcribing…");
+                    if task_running {
+                        eprintln!("transcribing…");
+                    } else {
+                        status.set_state("transcribing");
+                        eprintln!("transcribing…");
+                    }
                 }
             }
         }
@@ -451,22 +480,44 @@ pub fn run(a: &Args) -> Result<Vec<String>, String> {
         // Brain events: the end of a task arms the microphone again.
         match c.pump(Duration::from_millis(40))? {
             Some(BrainEvent::TaskUpdated(t)) => {
-                if last_task.as_ref() != Some(&t.task_id) && !t.title.trim().is_empty() {
+                let title = t.title.trim().to_string();
+                let finished = matches!(t.state.as_str(), "done" | "stopped");
+                let active = t.state == "active";
+                if last_task.as_ref() != Some(&t.task_id) && !title.is_empty() && !finished {
                     last_task = Some(t.task_id.clone());
-                    let title = t.title.trim().to_string();
                     if let UiUpdate::Heard(announced) = status.task_title(&title) {
                         notify("Skydive 收到", &announced);
                         eprintln!("you said: {announced} ✓ received");
                     }
-                    status.set_state("working");
                 }
-                if matches!(t.state.as_str(), "done" | "stopped") && busy {
-                    busy = false;
-                    if !c.stopped() {
+                if active {
+                    if current_task.as_ref() != Some(&t.task_id) || !task_running {
+                        // A new task (possibly replacing one through barge-in):
+                        // re-arm barge-in listening as usual.
+                        current_task = Some(t.task_id.clone());
+                        task_running = true;
+                        transcribing = false;
+                        if !c.stopped() {
+                            armed = true;
+                            pre.clear();
+                            status.set_state("working");
+                        }
+                    }
+                } else if finished && current_task.as_ref() == Some(&t.task_id) {
+                    current_task = None;
+                    task_running = false;
+                    if transcribing {
+                        // A barge-in utterance is still in flight: wait for
+                        // its new task, error or stop before re-arming.
+                    } else if !c.stopped() {
                         armed = true;
                         pre.clear();
-                        status.set_state("listening");
-                        eprintln!("task {} — listening again", t.state);
+                        if vad.speaking() {
+                            status.set_state("hearing");
+                        } else {
+                            status.set_state("listening");
+                            eprintln!("task {} — listening again", t.state);
+                        }
                     }
                 }
             }
@@ -489,17 +540,36 @@ pub fn run(a: &Args) -> Result<Vec<String>, String> {
                 if let UiUpdate::Agent(text) = status.say(&s.text) {
                     announce_agent(&text);
                 }
+            },
+            Some(BrainEvent::Label(l)) => {
+                // stop() always emits Paused (even if already Paused): that is
+                // the stop-word response when no task is left to update.
+                if l.label == "Paused" && transcribing {
+                    transcribing = false;
+                    if !task_running && !c.stopped() {
+                        armed = true;
+                        pre.clear();
+                        status.set_state("listening");
+                        eprintln!("stopped — listening again");
+                    }
+                }
             }
             Some(BrainEvent::Error(e)) => {
                 eprintln!("brain error ({}): {}", e.code, e.message);
                 status.error(&e.message);
-                if busy {
-                    busy = false;
+                if transcribing && matches!(e.code.as_str(), "audio" | "bad_event") {
+                    transcribing = false;
                     if !c.stopped() {
                         armed = true;
                         pre.clear();
-                        status.set_state("listening");
-                        eprintln!("listening again");
+                        if task_running {
+                            // Noise during barge-in: the task keeps running.
+                            status.set_state("working");
+                            eprintln!("barge-in heard nothing; still working — listening again");
+                        } else {
+                            status.set_state("listening");
+                            eprintln!("listening again");
+                        }
                     }
                 }
             }
@@ -595,6 +665,35 @@ mod tests {
         assert_eq!(s.user_transcript("hello", true), UiUpdate::Heard("hello".into()));
         assert_eq!(s.task_title("hello"), UiUpdate::None);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_keeps_working_state_during_barge_in_and_clears_partial_on_error() {
+        use std::sync::atomic::AtomicUsize;
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "openskydive-barge-status-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let home = dir.to_string_lossy().to_string();
+        let read = || -> serde_json::Value {
+            let text = std::fs::read_to_string(dir.join(".openskydive").join("voice-status.json")).unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+        let mut s = Status::new(&home);
+        s.set_state("working");
+        assert_eq!(s.user_transcript("open the", false), UiUpdate::Partial("open the".into()));
+        let doc = read();
+        assert_eq!(doc["state"], serde_json::json!("working"));
+        assert_eq!(doc["partial"], serde_json::json!("open the"));
+        // A noise/audio error clears the partial but keeps working if a task runs.
+        s.error("No speech heard");
+        let doc = read();
+        assert_eq!(doc["state"], serde_json::json!("working"));
+        assert_eq!(doc["partial"], serde_json::Value::Null);
+        assert_eq!(doc["error"], serde_json::json!("No speech heard"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
