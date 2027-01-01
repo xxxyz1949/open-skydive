@@ -140,3 +140,7 @@ $ cat ~/.openskydive/watchdog.log
 
 - No git commit; no changes to `clients/**`, `~/.local/bin/skydive-hud*`, `~/.config/opencode/**`, `LOCAL_SETUP.md`, `SKYDIVE_PARITY.md`, `STREAMING_DESIGN.md`, `~/open-skydive-loop-status.md`.
 - Only created/updated: `~/.local/bin/skydive-acceptance`, `~/open-skydive/ACCEPTANCE.md` (plus transient logs under `/tmp/opencode`).
+
+## Final rerun 2027-01-01 17:03:52 — 29 PASS / 0 WARN / 0 FAIL (rc=0)
+- includes barge-in (linux 40 tests), DeepSeek warm-up tuning, HUD active+partial, watchdog timer next 2027-01-01 17:04:35 CST
+- raw log: /tmp/opencode/acceptance-final.log
