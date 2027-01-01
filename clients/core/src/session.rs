@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::backend::{AxAction, Backends};
+use crate::draw::{self, DrawBackend, DrawBoard, DrawShape, DrawSpec};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::plan::{self, Mapping};
@@ -78,6 +79,10 @@ pub struct Client<T: Transport> {
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
+    /// The OS overlay that mirrors `draw_board` (None: drawings are tracked
+    /// in memory and acknowledged as shown, but nothing is painted).
+    draw: Option<Box<dyn DrawBackend>>,
+    draw_board: DrawBoard,
 }
 
 impl<T: Transport> Client<T> {
@@ -105,7 +110,20 @@ impl<T: Transport> Client<T> {
             said: Vec::new(),
             labels: Vec::new(),
             results: Vec::new(),
+            draw: None,
+            draw_board: DrawBoard::new(),
         }
+    }
+
+    /// Attach the OS drawing overlay backend. Drawings are recorded on the
+    /// board and mirrored to it after every draw line; no input is posted.
+    pub fn set_draw_backend(&mut self, backend: Box<dyn DrawBackend>) {
+        self.draw = Some(backend);
+    }
+
+    /// The drawings currently on screen (kept for tests and local state).
+    pub fn draw_board(&self) -> &DrawBoard {
+        &self.draw_board
     }
 
     pub fn now(&self) -> f64 {
@@ -136,9 +154,11 @@ impl<T: Transport> Client<T> {
             CaptureScope::Private { name, .. } => Some(name.clone()),
             CaptureScope::FullScreen { .. } => None,
         };
-        let mut capabilities = vec![CAPABILITIES[0].to_string()];
+        // `draw` is always offered (every mode, Guide included); element
+        // tables (`ax.elements`) need a bound target.
+        let mut capabilities = vec![CAPABILITIES[0].to_string(), CAPABILITIES[2].to_string()];
         if target_app.is_some() {
-            capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+            capabilities.insert(1, CAPABILITIES[1].to_string());
         }
         let create = SessionCreate {
             client: self.cfg.client_name.clone(),
@@ -393,6 +413,10 @@ impl<T: Transport> Client<T> {
             return Err("bad_command: stopped by the user".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        if let Line::Draw(spec) = &line {
+            // Drawing never posts input and works in every mode, Guide included.
+            return self.run_draw(c, spec);
+        }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
@@ -500,6 +524,138 @@ impl<T: Transport> Client<T> {
         }
         let via = self.b.launcher.open_app(name)?;
         Ok(json!({ "via": via }))
+    }
+
+    fn draw_mapping(&self, c: &WireCommand) -> Result<Mapping, String> {
+        let seq = c.frame_seq.or(c.seq);
+        seq.and_then(|s| self.frames.iter().find(|(n, _)| *n == s).map(|(_, m)| *m))
+            .or_else(|| self.frames.back().map(|(_, m)| *m))
+            .ok_or_else(|| "no_frame_mapping".to_string())
+    }
+
+    /// Resolve `#N` of a draw line in the table the brain named, re-reading the
+    /// element from the target app so the drawing follows it when it moved.
+    fn draw_element(&mut self, c: &WireCommand, n: u32) -> Result<(Mapping, AxElement), String> {
+        let target = self.binding().ok_or("no_target_app")?;
+        let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
+        if r.n != n {
+            return Err("bad_command: element id differs from the table reference".into());
+        }
+        let el = {
+            let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
+            table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?
+        };
+        let m = self
+            .frames
+            .back()
+            .map(|(_, m)| *m)
+            .ok_or("no_frame_mapping")?;
+        let tree = self.b.ax.tree(target, m.region, m.frame)?;
+        let (fresh, _) = privacy::element_table(&tree, target, m.frame);
+        // Same element by role and name; its rectangle may have moved since the
+        // table was sent (the drawing lands on where it is now).
+        let same = |e: &AxElement| {
+            e.role == el.role
+                && (e.title.as_ref(), e.label.as_ref(), e.placeholder.as_ref(), e.id.as_ref())
+                    == (el.title.as_ref(), el.label.as_ref(), el.placeholder.as_ref(), el.id.as_ref())
+        };
+        let current = fresh.into_iter().find(same).ok_or("stale_target")?;
+        Ok((m, current))
+    }
+
+    /// Draw one line on the overlay board (never posts input, works in every
+    /// mode, Guide included). Acknowledges with `observed.via = "overlay"`.
+    fn run_draw(&mut self, c: &WireCommand, spec: &DrawSpec) -> Result<Value, String> {
+        let now = self.now();
+        let display = self.cfg.scope.display();
+        let bounds = self
+            .b
+            .capture
+            .display_bounds(display)
+            .unwrap_or([0.0, 0.0, 0.0, 0.0]);
+        // A `#N` line must carry the matching element reference; a line
+        // without `#N` must not carry one.
+        match (&c.element, spec.element) {
+            (Some(r), Some(n)) if r.n == n => {}
+            (Some(r), Some(n)) => {
+                return Err(format!(
+                    "bad_command: element id #{n} differs from the table reference #{}",
+                    r.n
+                ));
+            }
+            (Some(r), None) => {
+                return Err(format!(
+                    "bad_command: element #{} does not match the draw line",
+                    r.n
+                ));
+            }
+            _ => {}
+        }
+        self.draw_board.expire(now);
+        let result: Result<(), String> = match spec.shape {
+            DrawShape::Clear => {
+                self.draw_board.clear();
+                Ok(())
+            }
+            DrawShape::Erase => {
+                if let Some(id) = &spec.id {
+                    self.draw_board.erase_id(id);
+                    Ok(())
+                } else {
+                    let mapping = self.draw_mapping(c)?;
+                    match draw::place(spec, &mapping, bounds) {
+                        Some(place) => {
+                            self.draw_board.erase_rect(place.rect);
+                            Ok(())
+                        }
+                        None => Err("no_frame_mapping".into()),
+                    }
+                }
+            }
+            _ => {
+                let placed = if let Some(n) = spec.element {
+                    let (m, el) = self.draw_element(c, n)?;
+                    let sx = m.region[2] / m.frame[0].max(1) as f64;
+                    let sy = m.region[3] / m.frame[1].max(1) as f64;
+                    let rect = [
+                        m.region[0] + el.x as f64 * sx,
+                        m.region[1] + el.y as f64 * sy,
+                        el.w as f64 * sx,
+                        el.h as f64 * sy,
+                    ];
+                    draw::place_on_element(spec, rect, bounds)
+                } else {
+                    match self.draw_mapping(c) {
+                        Ok(m) => draw::place(spec, &m, bounds),
+                        Err(_) => None,
+                    }
+                };
+                let place = match placed {
+                    Some(p) => Some(p),
+                    None if spec.shape == DrawShape::Answer
+                        && spec.element.is_none()
+                        && spec.nums.is_empty() =>
+                    {
+                        Some(draw::free_answer_place(bounds))
+                    }
+                    None => None,
+                };
+                match place {
+                    Some(place) => match self.draw_board.add(spec.clone(), place, now, spec.element.is_some()) {
+                        Ok(_) => Ok(()),
+                        Err(e) => Err(e),
+                    },
+                    None => Err("no_frame_mapping".into()),
+                }
+            }
+        };
+        if result.is_ok() {
+            if let Some(backend) = self.draw.as_mut() {
+                backend.sync(&self.draw_board, bounds, now)?;
+            }
+        }
+        result?;
+        Ok(json!({ "via": "overlay" }))
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
@@ -610,5 +766,18 @@ impl<T: Transport> Client<T> {
 impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
         let _ = self.release_input();
+        // Take the drawing layer down with the session.
+        let now = self.now();
+        let display = self.cfg.scope.display();
+        let bounds = self
+            .b
+            .capture
+            .display_bounds(display)
+            .unwrap_or([0.0, 0.0, 0.0, 0.0]);
+        let empty = DrawBoard::new();
+        if let Some(backend) = self.draw.as_mut() {
+            let _ = backend.sync(&empty, bounds, now);
+        }
+        self.draw_board.clear();
     }
 }

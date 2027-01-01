@@ -13,6 +13,7 @@
 use std::time::{Duration, Instant};
 
 use crate::backend::Backends;
+use crate::draw::DrawBackend;
 use crate::fakes;
 use crate::privacy::{CaptureScope, TargetBinding};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
@@ -144,7 +145,19 @@ pub fn run(client_name: &str, a: &Args, backends: Backends) -> Result<Vec<String
 
 /// [`run`] with a real target and a user-input monitor.
 pub fn run_with(client_name: &str, a: &Args, backends: Backends, hooks: RunHooks) -> Result<Vec<String>, String> {
-    run_with_memory(client_name, a, backends, hooks, None)
+    run_with_memory_draw(client_name, a, backends, hooks, None, None)
+}
+
+/// [`run_with`] with a drawing overlay backend (draw lines are rendered there
+/// and acknowledged as `observed.via = "overlay"`).
+pub fn run_with_draw(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    hooks: RunHooks,
+    draw: Option<Box<dyn DrawBackend>>,
+) -> Result<Vec<String>, String> {
+    run_with_memory_draw(client_name, a, backends, hooks, None, draw)
 }
 
 /// [`run_with`] with an optional note for its Private-mode target app.
@@ -154,6 +167,17 @@ pub fn run_with_memory(
     backends: Backends,
     hooks: RunHooks,
     app_note: Option<&str>,
+) -> Result<Vec<String>, String> {
+    run_with_memory_draw(client_name, a, backends, hooks, app_note, None)
+}
+
+fn run_with_memory_draw(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    hooks: RunHooks,
+    app_note: Option<&str>,
+    draw: Option<Box<dyn DrawBackend>>,
 ) -> Result<Vec<String>, String> {
     let mut cfg = ClientConfig::new(client_name);
     cfg.mode = a.mode;
@@ -170,6 +194,9 @@ pub fn run_with_memory(
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
+    if let Some(draw) = draw {
+        c.set_draw_backend(draw);
+    }
     c.set_user_monitor(hooks.user_events);
     let created = c.start(Duration::from_secs(5))?;
     let mut out = vec![format!("session {} with {}", created.session, created.brain)];

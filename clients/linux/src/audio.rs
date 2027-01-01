@@ -15,7 +15,7 @@ pub const CHUNK_BYTES: usize = 960;
 /// Speech threshold (dBFS) in one 20 ms window; speech is about -40..-15.
 pub const SPEECH_DBFS: f32 = -40.0;
 /// An utterance ends after this much audio with no speech window.
-pub const END_SILENCE_MS: u64 = 900;
+pub const END_SILENCE_MS: u64 = 650;
 /// Hard cap on one recording, matching the brain's push-to-talk cap.
 pub const MAX_UTTERANCE_MS: u64 = 120_000;
 /// Chunks kept before speech is first detected (300 ms).
@@ -227,19 +227,19 @@ mod tests {
         assert_eq!(vad.push(&loud, 60), VadEvent::SpeechStart);
         assert_eq!(vad.push(&loud, 80), VadEvent::Speech);
         assert_eq!(vad.push(&quiet, 100), VadEvent::Speech);
-        // 900 ms of silence after the last speech window ends the utterance.
-        assert_eq!(vad.push(&quiet, 960), VadEvent::Speech);
-        assert_eq!(vad.push(&quiet, 980), VadEvent::SpeechEnd);
+        // 650 ms of silence after the last speech window (80 ms) ends the utterance.
+        assert_eq!(vad.push(&quiet, 720), VadEvent::Speech); // 640 ms
+        assert_eq!(vad.push(&quiet, 740), VadEvent::SpeechEnd); // 660 ms
         assert!(!vad.speaking());
-        assert_eq!(vad.push(&quiet, 1000), VadEvent::Silence);
-        // A short silence shorter than 900 ms stays inside the speech.
+        assert_eq!(vad.push(&quiet, 760), VadEvent::Silence);
+        // A short silence shorter than 650 ms stays inside the speech.
         let mut v2 = Vad::new();
         assert_eq!(v2.push(&loud, 0), VadEvent::Silence);
         assert_eq!(v2.push(&loud, 20), VadEvent::Silence);
         assert_eq!(v2.push(&loud, 40), VadEvent::SpeechStart);
         assert_eq!(v2.push(&quiet, 100), VadEvent::Speech);
-        assert_eq!(v2.push(&quiet, 920), VadEvent::Speech);
-        assert_eq!(v2.push(&quiet, 940), VadEvent::SpeechEnd);
+        assert_eq!(v2.push(&quiet, 680), VadEvent::Speech); // 640 ms after 40 ms
+        assert_eq!(v2.push(&quiet, 700), VadEvent::SpeechEnd); // 660 ms after 40 ms
     }
 
     #[test]

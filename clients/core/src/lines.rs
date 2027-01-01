@@ -15,11 +15,13 @@
 //! `type hello` arrive like that and must mean here what the brain checked.
 //! Element lines always arrive in the form above.
 //!
-//! TODO(draw): drawing on screen (box, circle, arrow, step, label, card, pen,
-//! marker, erase, clear, answer; `x-draw` in protocol/openskydive-protocol.v1.json
-//! and docs/draw.md) is not implemented on Windows and Linux yet. These clients
-//! do not send the `draw` capability, so the brain sends them only `point` and
-//! the v1 ink lines; an overlay per display, the checks and `draw.event` come later.
+//! Drawing on screen (box, circle, arrow, step, label, card, pen, marker,
+//! erase, clear, answer; `x-draw` in protocol/openskydive-protocol.v1.json
+//! and docs/draw.md) parses to [`Line::Draw`]; it never posts input and is
+//! rendered by the platform `DrawBackend` through `clients/core/src/draw.rs`.
+//! The `ink ` prefix is accepted before any draw verb.
+
+use crate::draw::{self, DrawShape, DrawSpec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
@@ -90,6 +92,8 @@ pub enum Line {
     NoInput {
         verb: String,
     },
+    /// A drawing/answer-card line: rendered on the overlay, never posts input.
+    Draw(DrawSpec),
 }
 
 pub const MAX_TYPE_CHARS: usize = 2_000;
@@ -103,6 +107,9 @@ impl Line {
             Line::PressElement { .. } | Line::TypeElement { .. } | Line::FocusElement { .. }
         )
     }
+    pub fn is_draw(&self) -> bool {
+        matches!(self, Line::Draw(_))
+    }
     /// The frame-pixel point a pointer line acts on (first point for drag).
     pub fn point(&self) -> Option<(i64, i64)> {
         match *self {
@@ -114,7 +121,7 @@ impl Line {
         }
     }
     pub fn posts_input(&self) -> bool {
-        !matches!(self, Line::NoInput { .. } | Line::Wait { .. })
+        !matches!(self, Line::NoInput { .. } | Line::Wait { .. } | Line::Draw(_))
     }
 }
 
@@ -126,7 +133,7 @@ fn tokens(rest: &str) -> impl Iterator<Item = &str> {
 
 /// A whole or decimal number in the i32 range, rounded half to even like the
 /// Python and Swift parsers. No exponents.
-fn int(tok: Option<&str>) -> Result<i64, String> {
+pub(crate) fn int(tok: Option<&str>) -> Result<i64, String> {
     let t = tok.ok_or("missing number")?;
     let unsigned = t.strip_prefix('-').unwrap_or(t);
     let (whole, part) = unsigned.split_once('.').unwrap_or((unsigned, "0"));
@@ -165,7 +172,7 @@ fn is_quoted(s: &str) -> bool {
 /// The text of a line: quoted (`"` or `'`, with `\\ \" \' \n \t` escapes) or as
 /// written. An unknown escape stays as it is, so the client types exactly the
 /// text the brain checked.
-fn unquote(s: &str) -> Result<String, String> {
+pub(crate) fn unquote(s: &str) -> Result<String, String> {
     let s = s.trim();
     let Some(quote) = s.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
         return Ok(s.into());
@@ -235,8 +242,20 @@ fn canonical(verb: &str) -> &str {
         "sleep" => "wait",
         "finish" => "done",
         "write" => "type",
+        "rect" | "rectangle" => "box",
+        "oval" => "ellipse",
+        "polyline" => "stroke",
+        "highlighter" => "marker",
+        "badge" => "step",
+        "eraser" => "erase",
+        "callout" => "card",
         v => v,
     }
+}
+
+/// A draw line (verb canonicalized already) or an `ink <verb> ...` line.
+fn draw_line(verb: &str, rest: &str) -> Result<Line, String> {
+    draw::parse_draw(verb, rest).map(Line::Draw)
 }
 
 pub fn parse(line: &str) -> Result<Line, String> {
@@ -257,6 +276,22 @@ pub fn parse(line: &str) -> Result<Line, String> {
     let rest = rest.trim();
     if verb == "focus" || (matches!(verb, "press" | "click" | "type") && rest.starts_with('#')) {
         return element(verb, right, rest);
+    }
+    if verb == "ink" {
+        // `ink box 1 1 5 5`: any draw verb may follow the `ink` prefix.
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
+            .unwrap_or(rest.len());
+        let (word, tail) = rest.split_at(end);
+        let lower = word.to_ascii_lowercase();
+        let sub = canonical(&lower);
+        if word.is_empty() || DrawShape::from_verb(sub).is_none() {
+            return Err("ink needs a shape: box, circle, arrow, line, pen, clear...".into());
+        }
+        return draw_line(sub, tail.trim());
+    }
+    if DrawShape::from_verb(&verb).is_some() {
+        return draw_line(&verb, rest);
     }
     let quoted = rest.strip_prefix(':').unwrap_or(rest); // `type: "text"` is accepted too
     let mut toks = tokens(rest);

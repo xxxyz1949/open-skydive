@@ -11,11 +11,19 @@ continuous-listening voice agent driven by a global hotkey on KDE Wayland.
 | **Ctrl+Esc** | Stop the session and everything it is doing |
 
 Ctrl+Space is held by the `skydive-hotkey` user service (XDG GlobalShortcuts
-portal, app id `ai.openskydive.App`). In a running session the client keeps
-listening: speech is detected by an energy VAD, streamed to the brain as
-AudioIn frames and transcribed locally (parakeet:v3). After each task the
-microphone is armed again automatically; say "stop" to stop a task or press
-Ctrl+Esc to end the session.
+portal, app id `ai.openskydive.App`). In a running session it writes to
+`~/.openskydive/talk.fifo` to pause/resume listening (or end the utterance
+early while speaking). The client keeps listening: speech is detected by an
+energy VAD, streamed to the brain as AudioIn frames and transcribed locally
+(parakeet:v3). After each task the microphone is armed again automatically;
+say "stop" to stop a task or press Ctrl+Esc to end the session.
+
+The client mirrors every event into `~/.openskydive/voice-status.json`
+(seq, state, heard, said, error). The OpenCode TUI plugin
+`~/.config/opencode/plugins/skydive-tui/tui.js` (listed in `cli.json`
+`plugins`) polls it and shows toasts: what you said (`✓ 收到: ...`), the
+agent's spoken answer (`Skydive: ...`), errors and "正在听…".
+`say` lines are also read aloud with espeak-ng (fallback spd-say).
 
 ## Pieces
 

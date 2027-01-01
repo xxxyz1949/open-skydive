@@ -31,6 +31,7 @@ pub mod atspi;
 pub mod audio;
 pub mod ax;
 pub mod display;
+pub mod draw_overlay;
 pub mod input;
 pub mod keysyms;
 pub mod monitor;
@@ -51,6 +52,7 @@ pub mod pw;
 pub mod x11;
 
 use openskydive_client_core::backend::Backends;
+use openskydive_client_core::draw::DrawBackend;
 use openskydive_client_core::fakes;
 use openskydive_client_core::privacy::TargetBinding;
 use openskydive_client_core::protocol::Mode;
@@ -106,7 +108,9 @@ pub fn run_real(a: &Args) -> Result<Vec<String>, String> {
         target: real.target.unwrap_or(FAKE_TARGET),
         user_events: user_monitor(monitor),
     };
-    runner::run_with(CLIENT_NAME, a, real.backends, hooks)
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    let draw: Box<dyn DrawBackend> = Box::new(draw_overlay::OverlayBackend::new(&home));
+    runner::run_with_draw(CLIENT_NAME, a, real.backends, hooks, Some(draw))
 }
 
 /// The core's `UserMonitor`: the session polls it between brain messages and

@@ -8,8 +8,9 @@
 //! (the stop shortcut) stops it all. The talk shortcut pauses/resumes
 //! listening, or ends the utterance early while speaking.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::TryRecvError;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use openskydive_client_core::privacy::CaptureScope;
@@ -33,10 +34,178 @@ impl Drop for PidGuard {
     }
 }
 
+/// Mirrors the voice session into ~/.openskydive/voice-status.json for the
+/// OpenCode TUI plugin (what was heard, that it was received, what was said).
+struct Status {
+    home: String,
+    seq: u64,
+    state: String,
+    heard: Option<String>,
+    said: Option<String>,
+    error: Option<String>,
+}
+
+impl Status {
+    fn new(home: &str) -> Self {
+        Status {
+            home: home.to_string(),
+            seq: 0,
+            state: "listening".into(),
+            heard: None,
+            said: None,
+            error: None,
+        }
+    }
+
+    fn flush(&mut self) {
+        self.seq += 1;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let doc = serde_json::json!({
+            "seq": self.seq,
+            "state": self.state,
+            "heard": self.heard,
+            "said": self.said,
+            "error": self.error,
+            "pid": std::process::id(),
+            "updated": now,
+        });
+        let dir = std::path::PathBuf::from(&self.home).join(".openskydive");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("voice-status.json");
+        let tmp = dir.join("voice-status.json.tmp");
+        if std::fs::write(&tmp, doc.to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
+    fn set_state(&mut self, state: &str) {
+        self.state = state.into();
+        self.flush();
+    }
+
+    fn heard(&mut self, text: &str) {
+        self.heard = Some(text.to_string());
+        self.flush();
+    }
+
+    fn said(&mut self, text: &str) {
+        self.said = Some(text.to_string());
+        self.flush();
+    }
+
+    fn error(&mut self, message: &str) {
+        self.error = Some(message.to_string());
+        self.flush();
+    }
+}
+
+/// Desktop notification (visible even when OpenCode is not focused).
+fn notify(summary: &str, body: &str) {
+    let body = body.trim();
+    if body.is_empty() {
+        return;
+    }
+    let _ = std::process::Command::new("notify-send")
+        .args(["-a", "OpenSkydive", "-t", "5000", "--", summary, body])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// True for Han/CJK characters: Chinese text is read with the Mandarin voice
+/// (`cmn`), everything else with English (`en`).
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF       // CJK Unified Ideographs Extension A
+        | 0x4E00..=0x9FFF     // CJK Unified Ideographs
+        | 0xF900..=0xFAFF     // CJK Compatibility Ideographs
+        | 0x20000..=0x2A6DF   // Extension B
+        | 0x2A700..=0x2B73F   // Extension C
+        | 0x2B740..=0x2B81F   // Extension D
+        | 0x2B820..=0x2CEAF   // Extension E
+        | 0x2CEB0..=0x2EBEF   // Extension F
+        | 0x30000..=0x3134F   // Extension G
+    )
+}
+
+/// espeak-ng voice for a reply: `cmn` when it contains CJK characters, else `en`.
+fn tts_voice(text: &str) -> &'static str {
+    if text.chars().any(is_cjk) { "cmn" } else { "en" }
+}
+
+/// The agent's `say` lines are spoken aloud: espeak-ng when present, else
+/// spd-say (both offline). Never blocks the voice loop.
+fn speak(text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let spawn = |prog: &str, args: &[&str]| {
+        std::process::Command::new(prog)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    };
+    if spawn("espeak-ng", &["-s", "170", "-v", tts_voice(text), text]) {
+        return;
+    }
+    let _ = spawn("spd-say", &["-w", text]);
+}
+
+/// Ctrl+Space while a session runs: the hotkey daemon writes a line to
+/// ~/.openskydive/talk.fifo; a reader thread counts presses for the loop.
+fn spawn_talk_fifo(home: &str) -> Arc<AtomicUsize> {
+    let dir = std::path::PathBuf::from(home).join(".openskydive");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("talk.fifo");
+    let _ = std::fs::remove_file(&path);
+    let _ = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let c = counter.clone();
+    let _ = std::thread::Builder::new()
+        .name("openskydive-talk-fifo".into())
+        .spawn(move || {
+            use std::io::Read;
+            loop {
+                match std::fs::File::open(&path) {
+                    Ok(mut f) => {
+                        let mut buf = [0u8; 64];
+                        loop {
+                            match f.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    for b in &buf[..n] {
+                                        if *b == b'\n' {
+                                            c.fetch_add(1, Ordering::SeqCst);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(200)),
+                }
+            }
+        });
+    counter
+}
+
 pub fn run(a: &Args) -> Result<Vec<String>, String> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     let _pid_guard = {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
-        let path = std::path::PathBuf::from(home).join(".openskydive").join("client.pid");
+        let path = std::path::PathBuf::from(&home).join(".openskydive").join("client.pid");
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -61,6 +230,7 @@ pub fn run(a: &Args) -> Result<Vec<String>, String> {
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, real.backends);
+    c.set_draw_backend(Box::new(crate::draw_overlay::OverlayBackend::new(&home)));
     c.set_user_monitor(user_monitor(monitor));
     let created = c.start(Duration::from_secs(5))?;
     let mut out = vec![format!("session {} with {}", created.session, created.brain)];
@@ -72,8 +242,12 @@ pub fn run(a: &Args) -> Result<Vec<String>, String> {
     let mut pre: Vec<Vec<u8>> = Vec::new();
     let mut armed = true; // the launcher started this session to listen
     let mut busy = false; // transcription or task in flight
-    let mut seen_talk = talk.load(Ordering::SeqCst);
+    let fifo_talk = spawn_talk_fifo(&home);
+    let mut seen_talk = talk.load(Ordering::SeqCst) + fifo_talk.load(Ordering::SeqCst);
     let mut last_frame = Instant::now();
+    let mut status = Status::new(&home);
+    status.flush();
+    let mut last_task: Option<serde_json::Value> = None;
 
     eprintln!(
         "voice mode: speak now — the talk shortcut pauses/resumes listening or ends an utterance; Ctrl+Esc stops everything"
@@ -84,8 +258,9 @@ pub fn run(a: &Args) -> Result<Vec<String>, String> {
             break;
         }
 
-        // Talk shortcut presses since the last iteration (drained by poll_user/pump).
-        let n = talk.load(Ordering::SeqCst);
+        // Talk shortcut presses since the last iteration (drained by poll_user/pump,
+        // or written to talk.fifo by the hotkey daemon while a session runs).
+        let n = talk.load(Ordering::SeqCst) + fifo_talk.load(Ordering::SeqCst);
         if n != seen_talk {
             seen_talk = n;
             if busy {
@@ -93,6 +268,7 @@ pub fn run(a: &Args) -> Result<Vec<String>, String> {
             } else if !armed {
                 armed = true;
                 pre.clear();
+                status.set_state("listening");
                 eprintln!("listening: speak now");
             } else if vad.speaking() {
                 vad.force_end();
@@ -100,10 +276,12 @@ pub fn run(a: &Args) -> Result<Vec<String>, String> {
                 armed = false;
                 busy = true;
                 pre.clear();
+                status.set_state("transcribing");
                 eprintln!("transcribing…");
             } else {
                 armed = false;
                 pre.clear();
+                status.set_state("paused");
                 eprintln!("listening paused");
             }
         }
@@ -134,6 +312,7 @@ pub fn run(a: &Args) -> Result<Vec<String>, String> {
                         c.send_audio(&p)?;
                     }
                     c.send_audio(&chunk)?;
+                    status.set_state("hearing");
                     eprintln!("hearing you…");
                 }
                 VadEvent::Speech => c.send_audio(&chunk)?,
@@ -143,6 +322,7 @@ pub fn run(a: &Args) -> Result<Vec<String>, String> {
                     armed = false;
                     busy = true;
                     pre.clear();
+                    status.set_state("transcribing");
                     eprintln!("transcribing…");
                 }
             }
@@ -150,26 +330,40 @@ pub fn run(a: &Args) -> Result<Vec<String>, String> {
 
         // Brain events: the end of a task arms the microphone again.
         match c.pump(Duration::from_millis(40))? {
-            Some(BrainEvent::TaskUpdated(t)) if matches!(t.state.as_str(), "done" | "stopped") => {
-                if busy {
+            Some(BrainEvent::TaskUpdated(t)) => {
+                if last_task.as_ref() != Some(&t.task_id) && !t.title.trim().is_empty() {
+                    last_task = Some(t.task_id.clone());
+                    let title = t.title.trim().to_string();
+                    status.heard(&title);
+                    status.set_state("working");
+                    notify("Skydive 收到", &title);
+                    eprintln!("you said: {title}  ✓ received");
+                }
+                if matches!(t.state.as_str(), "done" | "stopped") && busy {
                     busy = false;
                     if !c.stopped() {
                         armed = true;
                         pre.clear();
+                        status.set_state("listening");
                         eprintln!("task {} — listening again", t.state);
                     }
                 }
             }
             Some(BrainEvent::Say(s)) => {
                 eprintln!("skydive: {}", s.text);
+                status.said(&s.text);
+                notify("Skydive", &s.text);
+                speak(&s.text);
             }
             Some(BrainEvent::Error(e)) => {
                 eprintln!("brain error ({}): {}", e.code, e.message);
+                status.error(&e.message);
                 if busy {
                     busy = false;
                     if !c.stopped() {
                         armed = true;
                         pre.clear();
+                        status.set_state("listening");
                         eprintln!("listening again");
                     }
                 }
@@ -190,6 +384,22 @@ pub fn run(a: &Args) -> Result<Vec<String>, String> {
     if c.stopped() {
         out.push("stopped".into());
     }
+    status.set_state("stopped");
     drop(mic);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tts_voice_uses_mandarin_for_cjk_and_english_otherwise() {
+        assert_eq!(tts_voice("It is the blue button"), "en");
+        assert_eq!(tts_voice("点击蓝色按钮"), "cmn");
+        assert_eq!(tts_voice("Open the 设置 app"), "cmn");
+        assert_eq!(tts_voice("日本語"), "cmn"); // kanji are CJK ideographs
+        assert_eq!(tts_voice("한국어"), "en"); // hangul is not Han
+        assert_eq!(tts_voice("\u{20000}"), "cmn"); // Extension B
+    }
 }

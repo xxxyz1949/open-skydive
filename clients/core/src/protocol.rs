@@ -28,8 +28,8 @@ pub mod ev {
     /// Local, private planner context supplied by the client.
     pub const MEMORY_SET: &str = "memory.set";
     pub const ANSWER_INSERT: &str = "answer.insert";
-    /// TODO(draw): drawing feedback (docs/draw.md); sent only by clients with
-    /// the `draw` capability, which this client does not have yet.
+    /// Drawing feedback (docs/draw.md); sent only by clients with the `draw`
+    /// capability (user cleared/dismissed/paused drawings).
     pub const DRAW_EVENT: &str = "draw.event";
     // brain -> client
     pub const SESSION_CREATED: &str = "session.created";
@@ -87,8 +87,11 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
     ev::AX_QUERY,
 ];
 
-/// Capabilities this skeleton implements. `live` and `voice.out` come later.
-pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+/// Capabilities the shared clients implement. `draw` is always sent; the
+/// element table (`ax.elements`) needs a bound target; `live` and `voice.out`
+/// come later. `draw.visible` is not claimed (the Linux overlay is not
+/// guaranteed to be inside the captured frame).
+pub const CAPABILITIES: [&str; 3] = ["ax.query", "ax.elements", "draw"];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
