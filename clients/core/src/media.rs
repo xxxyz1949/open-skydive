@@ -61,4 +61,23 @@ mod tests {
         assert!(decode(&f[..5]).is_err());
         assert!(decode(&encode(MediaKind::VoiceOut, f64::NAN, 1, b"")).is_err());
     }
+
+    #[test]
+    fn decodes_voice_out_header_and_pcm_payload() {
+        // Two PCM16 LE samples (0x1234, -2): 34 12 fe ff, kind 3 = voice_out.
+        let pcm = [0x34u8, 0x12, 0xfe, 0xff];
+        let f = encode(MediaKind::VoiceOut, 123.5, 0x0102_0304, &pcm);
+        assert_eq!(f.len(), HEADER_BYTES + pcm.len());
+        assert_eq!(f[0], 3);
+        assert_eq!(&f[1..9], &123.5f64.to_be_bytes());
+        assert_eq!(&f[9..13], &[1, 2, 3, 4]);
+        assert_eq!(&f[13..], &pcm);
+        let (kind, ts, seq, payload) = decode(&f).unwrap();
+        assert_eq!(kind, MediaKind::VoiceOut);
+        assert_eq!(ts, 123.5);
+        assert_eq!(seq, 0x0102_0304);
+        assert_eq!(payload, &pcm);
+        assert!(decode(&f[..12]).is_err(), "header is 13 bytes");
+        assert!(decode(&[9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
+    }
 }

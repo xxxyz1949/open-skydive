@@ -391,6 +391,45 @@ pub struct TaskUpdated {
     pub title: String,
 }
 
+/// Speaker of a live transcript or live activity event.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LiveRole {
+    User,
+    Agent,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveState {
+    pub on: bool,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub fps: Option<f64>,
+    #[serde(default)]
+    pub audio_rate: Option<u32>,
+    #[serde(default)]
+    pub reference_window: Option<bool>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveTranscript {
+    pub role: LiveRole,
+    pub text: String,
+    #[serde(rename = "final", default)]
+    pub is_final: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveActivity {
+    pub who: LiveRole,
+    pub active: bool,
+    #[serde(default)]
+    pub interrupted: bool,
+}
+
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
@@ -402,6 +441,9 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    LiveState(LiveState),
+    LiveTranscript(LiveTranscript),
+    LiveActivity(LiveActivity),
     Other(String),
 }
 
@@ -420,6 +462,9 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
+            ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
+            ev::LIVE_ACTIVITY => BrainEvent::LiveActivity(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })
@@ -477,6 +522,79 @@ mod tests {
         assert_eq!(
             BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap(),
             BrainEvent::Other("clock.report".into())
+        );
+    }
+
+    #[test]
+    fn parses_live_transcript_state_and_activity() {
+        let partial = r#"{"type":"live.transcript","id":"e","session":"s","ts":1,
+            "data":{"role":"user","text":"open the","final":false}}"#;
+        assert_eq!(
+            BrainEvent::parse(partial).unwrap(),
+            BrainEvent::LiveTranscript(LiveTranscript {
+                role: LiveRole::User,
+                text: "open the".into(),
+                is_final: false,
+            })
+        );
+        let final_agent =
+            r#"{"type":"live.transcript","data":{"role":"agent","text":"Opening the search field","final":true}}"#;
+        match BrainEvent::parse(final_agent).unwrap() {
+            BrainEvent::LiveTranscript(t) => {
+                assert_eq!(t.role, LiveRole::Agent);
+                assert_eq!(t.text, "Opening the search field");
+                assert!(t.is_final);
+            }
+            other => panic!("{other:?}"),
+        }
+        // `final` is optional in the spec and defaults to false (partial).
+        assert_eq!(
+            BrainEvent::parse(r#"{"type":"live.transcript","data":{"role":"user","text":"hi"}}"#).unwrap(),
+            BrainEvent::LiveTranscript(LiveTranscript {
+                role: LiveRole::User,
+                text: "hi".into(),
+                is_final: false,
+            })
+        );
+        assert!(BrainEvent::parse(r#"{"type":"live.transcript","data":{"role":"system","text":"x"}}"#).is_err());
+
+        let state = r#"{"type":"live.state","data":{"on":true,"provider":"fake-live","fps":1,"audio_rate":24000}}"#;
+        match BrainEvent::parse(state).unwrap() {
+            BrainEvent::LiveState(s) => {
+                assert!(s.on);
+                assert_eq!(s.provider.as_deref(), Some("fake-live"));
+                assert_eq!(s.fps, Some(1.0));
+                assert_eq!(s.audio_rate, Some(24000));
+                assert_eq!((s.reference_window, s.error), (None, None));
+            }
+            other => panic!("{other:?}"),
+        }
+        let state_off = r#"{"type":"live.state","data":{"on":false,"provider":"fake:demo","error":"closed"}}"#;
+        match BrainEvent::parse(state_off).unwrap() {
+            BrainEvent::LiveState(s) => {
+                assert!(!s.on);
+                assert_eq!(s.error.as_deref(), Some("closed"));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let activity = r#"{"type":"live.activity","data":{"who":"agent","active":false,"interrupted":true}}"#;
+        assert_eq!(
+            BrainEvent::parse(activity).unwrap(),
+            BrainEvent::LiveActivity(LiveActivity {
+                who: LiveRole::Agent,
+                active: false,
+                interrupted: true,
+            })
+        );
+        let activity_user = r#"{"type":"live.activity","data":{"who":"user","active":true}}"#;
+        assert_eq!(
+            BrainEvent::parse(activity_user).unwrap(),
+            BrainEvent::LiveActivity(LiveActivity {
+                who: LiveRole::User,
+                active: true,
+                interrupted: false,
+            })
         );
     }
 }

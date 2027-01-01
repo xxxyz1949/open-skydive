@@ -8,6 +8,7 @@ use openskydive_client_core::media;
 use openskydive_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
 use openskydive_client_core::protocol::*;
 use openskydive_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
+use openskydive_client_core::session::VoiceOutSink;
 use openskydive_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
 use openskydive_client_core::{Client, ClientConfig};
 use serde_json::{Value, json};
@@ -144,6 +145,67 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
         json!({"query_id": "q1", "app": null, "elements": []})
     );
     assert!(h.ax_reads.borrow().is_empty());
+}
+
+#[test]
+fn voice_out_binary_frames_reach_the_player_without_breaking_text() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    struct Capture {
+        played: Rc<RefCell<Vec<Vec<u8>>>>,
+        flushes: Rc<Cell<usize>>,
+    }
+    impl VoiceOutSink for Capture {
+        fn play(&mut self, pcm: &[u8]) {
+            self.played.borrow_mut().push(pcm.to_vec());
+        }
+        fn flush(&mut self) {
+            self.flushes.set(self.flushes.get() + 1);
+        }
+    }
+
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    let played = Rc::new(RefCell::new(Vec::new()));
+    let flushes = Rc::new(Cell::new(0));
+    c.set_voice_out(Box::new(Capture {
+        played: played.clone(),
+        flushes: flushes.clone(),
+    }));
+
+    // Kind 3 (voice_out): PCM16 LE 24 kHz mono payload reaches the sink.
+    let pcm = vec![0x34, 0x12, 0xfe, 0xff, 0x00, 0x00];
+    brain
+        .0
+        .send_binary(media::encode(media::MediaKind::VoiceOut, 2.5, 7, &pcm))
+        .unwrap();
+    assert_eq!(c.pump(T).unwrap(), None, "binary frames yield no brain event");
+    assert_eq!(played.borrow().as_slice(), &[pcm.clone()]);
+
+    // Text events after (and around) binary frames still parse normally.
+    brain.say("say", json!({"text": "hello"}));
+    match c.pump(T).unwrap() {
+        Some(BrainEvent::Say(s)) => assert_eq!(s.text, "hello"),
+        other => panic!("{other:?}"),
+    }
+    // A malformed binary frame is logged and does not poison the next event.
+    brain.0.send_binary(vec![3, 0, 0]).unwrap();
+    assert_eq!(c.pump(T).unwrap(), None);
+    assert!(c.log.iter().any(|l| l.contains("bad binary media frame")), "{:?}", c.log);
+    brain.say("live.transcript", json!({"role": "user", "text": "hi", "final": false}));
+    match c.pump(T).unwrap() {
+        Some(BrainEvent::LiveTranscript(t)) => {
+            assert_eq!(t.role, LiveRole::User);
+            assert_eq!(t.text, "hi");
+            assert!(!t.is_final);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(played.borrow().len(), 1);
+
+    // Explicit flush (stop/session end) reaches the sink too.
+    c.flush_voice_out();
+    assert_eq!(flushes.get(), 1);
 }
 
 #[test]

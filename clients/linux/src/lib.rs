@@ -36,6 +36,7 @@ pub mod input;
 pub mod keysyms;
 pub mod monitor;
 pub mod pixels;
+pub mod player;
 pub mod portal;
 pub mod proc;
 pub mod target;

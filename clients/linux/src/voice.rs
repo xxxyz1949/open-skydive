@@ -14,13 +14,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use openskydive_client_core::privacy::CaptureScope;
-use openskydive_client_core::protocol::BrainEvent;
+use openskydive_client_core::protocol::{BrainEvent, LiveRole};
 use openskydive_client_core::runner::{Args, FAKE_TARGET};
 use openskydive_client_core::safety::ConfirmPolicy;
 use openskydive_client_core::session::{Client, ClientConfig};
 use openskydive_client_core::transport::WsTransport;
 
 use crate::audio::{self, Vad, VadEvent};
+use crate::player::AudioPlayer;
 use crate::{real_backends, require_monitor, user_monitor, CLIENT_NAME};
 
 /// Removes ~/.openskydive/client.pid on exit (any path).
@@ -34,15 +35,39 @@ impl Drop for PidGuard {
     }
 }
 
+/// What the voice loop should print/notify/speak after a status update; the
+/// status fields themselves were already updated and flushed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UiUpdate {
+    None,
+    /// A user partial transcript: print `… text`.
+    Partial(String),
+    /// A user final transcript or a task title: notify + print received.
+    Heard(String),
+    /// New agent text: print/notify/speak like a `say` line.
+    Agent(String),
+}
+
 /// Mirrors the voice session into ~/.openskydive/voice-status.json for the
-/// OpenCode TUI plugin (what was heard, that it was received, what was said).
+/// OpenCode TUI plugin (what was heard, that it was received, what was said,
+/// and the live partial transcript while the user speaks).
 struct Status {
     home: String,
     seq: u64,
     state: String,
     heard: Option<String>,
+    partial: Option<String>,
     said: Option<String>,
     error: Option<String>,
+    /// Last user text announced via final transcript or task title; a
+    /// TaskUpdated with the same title does not notify/print twice.
+    last_notified: Option<String>,
+    /// Last `say` event text, to dedupe agent live transcripts against it.
+    last_say: Option<String>,
+    /// Last raw cumulative agent transcript seen, and the last full text
+    /// announced from a transcript.
+    agent_seen: String,
+    last_agent_announced: Option<String>,
 }
 
 impl Status {
@@ -52,8 +77,13 @@ impl Status {
             seq: 0,
             state: "listening".into(),
             heard: None,
+            partial: None,
             said: None,
             error: None,
+            last_notified: None,
+            last_say: None,
+            agent_seen: String::new(),
+            last_agent_announced: None,
         }
     }
 
@@ -67,6 +97,7 @@ impl Status {
             "seq": self.seq,
             "state": self.state,
             "heard": self.heard,
+            "partial": self.partial,
             "said": self.said,
             "error": self.error,
             "pid": std::process::id(),
@@ -86,20 +117,107 @@ impl Status {
         self.flush();
     }
 
-    fn heard(&mut self, text: &str) {
-        self.heard = Some(text.to_string());
-        self.flush();
-    }
-
-    fn said(&mut self, text: &str) {
-        self.said = Some(text.to_string());
-        self.flush();
-    }
-
     fn error(&mut self, message: &str) {
         self.error = Some(message.to_string());
         self.flush();
     }
+
+    /// User `live.transcript`: partials update `partial`, the final clears it
+    /// and becomes `heard`. `last_notified` makes the following TaskUpdated
+    /// with the same title a no-op for notifications/printing.
+    fn user_transcript(&mut self, text: &str, final_: bool) -> UiUpdate {
+        let text = text.trim();
+        if text.is_empty() {
+            if final_ && self.partial.take().is_some() {
+                self.flush();
+            }
+            return UiUpdate::None;
+        }
+        if !final_ {
+            if self.partial.as_deref() == Some(text) {
+                return UiUpdate::None;
+            }
+            self.partial = Some(text.to_string());
+            self.flush();
+            return UiUpdate::Partial(text.to_string());
+        }
+        self.partial = None;
+        self.heard = Some(text.to_string());
+        self.last_notified = Some(text.to_string());
+        self.flush();
+        UiUpdate::Heard(text.to_string())
+    }
+
+    /// Task title from `task.updated`: same as the last notified heard text
+    /// is skipped; a different title replaces `heard` and is announced.
+    fn task_title(&mut self, title: &str) -> UiUpdate {
+        let title = title.trim();
+        if title.is_empty() || self.last_notified.as_deref() == Some(title) {
+            return UiUpdate::None;
+        }
+        self.partial = None;
+        self.heard = Some(title.to_string());
+        self.last_notified = Some(title.to_string());
+        self.flush();
+        UiUpdate::Heard(title.to_string())
+    }
+
+    /// `say` event: announce it unless an agent transcript already announced
+    /// the exact same text. Always record it to dedupe later transcripts.
+    fn say(&mut self, text: &str) -> UiUpdate {
+        let text = text.trim();
+        if text.is_empty() {
+            return UiUpdate::None;
+        }
+        self.last_say = Some(text.to_string());
+        if self.last_agent_announced.as_deref() == Some(text) {
+            return UiUpdate::None;
+        }
+        self.said = Some(text.to_string());
+        self.flush();
+        UiUpdate::Agent(text.to_string())
+    }
+
+    /// Agent `live.transcript` (cumulative text): when it adds new text that
+    /// was not already said by a `say` event, act like `say` with the new part.
+    fn agent_transcript(&mut self, text: &str, _final: bool) -> UiUpdate {
+        let text = text.trim();
+        if text.is_empty() || text == self.agent_seen {
+            return UiUpdate::None;
+        }
+        let new = if !self.agent_seen.is_empty() && text.starts_with(&self.agent_seen) {
+            let rest = text[self.agent_seen.len()..].trim();
+            if rest.is_empty() {
+                return UiUpdate::None;
+            }
+            rest.to_string()
+        } else if !self.agent_seen.is_empty() && self.agent_seen.starts_with(text) {
+            return UiUpdate::None; // shorter cumulative snapshot: no new text
+        } else {
+            text.to_string()
+        };
+        self.agent_seen = text.to_string();
+        if self.last_agent_announced.as_deref() == Some(text) {
+            return UiUpdate::None;
+        }
+        if let Some(say) = self.last_say.as_deref() {
+            let say = say.trim();
+            if say == text || say.starts_with(text) || say.ends_with(&new) {
+                self.last_agent_announced = Some(text.to_string());
+                return UiUpdate::None;
+            }
+        }
+        self.last_agent_announced = Some(text.to_string());
+        self.said = Some(text.to_string());
+        self.flush();
+        UiUpdate::Agent(new)
+    }
+}
+
+fn announce_agent(text: &str) {
+    eprintln!("skydive: {text}");
+    notify("Skydive", text);
+    speak(text);
 }
 
 /// Desktop notification (visible even when OpenCode is not focused).
@@ -231,6 +349,7 @@ pub fn run(a: &Args) -> Result<Vec<String>, String> {
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, real.backends);
     c.set_draw_backend(Box::new(crate::draw_overlay::OverlayBackend::new(&home)));
+    c.set_voice_out(Box::new(AudioPlayer::new()));
     c.set_user_monitor(user_monitor(monitor));
     let created = c.start(Duration::from_secs(5))?;
     let mut out = vec![format!("session {} with {}", created.session, created.brain)];
@@ -254,6 +373,7 @@ pub fn run(a: &Args) -> Result<Vec<String>, String> {
     );
 
     loop {
+        c.poll_user()?;
         if c.stopped() {
             break;
         }
@@ -334,10 +454,11 @@ pub fn run(a: &Args) -> Result<Vec<String>, String> {
                 if last_task.as_ref() != Some(&t.task_id) && !t.title.trim().is_empty() {
                     last_task = Some(t.task_id.clone());
                     let title = t.title.trim().to_string();
-                    status.heard(&title);
+                    if let UiUpdate::Heard(announced) = status.task_title(&title) {
+                        notify("Skydive 收到", &announced);
+                        eprintln!("you said: {announced} ✓ received");
+                    }
                     status.set_state("working");
-                    notify("Skydive 收到", &title);
-                    eprintln!("you said: {title}  ✓ received");
                 }
                 if matches!(t.state.as_str(), "done" | "stopped") && busy {
                     busy = false;
@@ -349,11 +470,25 @@ pub fn run(a: &Args) -> Result<Vec<String>, String> {
                     }
                 }
             }
+            Some(BrainEvent::LiveTranscript(t)) => match t.role {
+                LiveRole::User => match status.user_transcript(&t.text, t.is_final) {
+                    UiUpdate::Partial(text) => eprintln!("… {text}"),
+                    UiUpdate::Heard(text) => {
+                        notify("Skydive 收到", &text);
+                        eprintln!("you said: {text} ✓ received");
+                    }
+                    _ => {}
+                },
+                LiveRole::Agent => {
+                    if let UiUpdate::Agent(text) = status.agent_transcript(&t.text, t.is_final) {
+                        announce_agent(&text);
+                    }
+                }
+            },
             Some(BrainEvent::Say(s)) => {
-                eprintln!("skydive: {}", s.text);
-                status.said(&s.text);
-                notify("Skydive", &s.text);
-                speak(&s.text);
+                if let UiUpdate::Agent(text) = status.say(&s.text) {
+                    announce_agent(&text);
+                }
             }
             Some(BrainEvent::Error(e)) => {
                 eprintln!("brain error ({}): {}", e.code, e.message);
@@ -384,6 +519,7 @@ pub fn run(a: &Args) -> Result<Vec<String>, String> {
     if c.stopped() {
         out.push("stopped".into());
     }
+    c.flush_voice_out();
     status.set_state("stopped");
     drop(mic);
     Ok(out)
@@ -401,5 +537,101 @@ mod tests {
         assert_eq!(tts_voice("日本語"), "cmn"); // kanji are CJK ideographs
         assert_eq!(tts_voice("한국어"), "en"); // hangul is not Han
         assert_eq!(tts_voice("\u{20000}"), "cmn"); // Extension B
+    }
+
+    #[test]
+    fn status_updates_partial_heard_and_dedupes_task_titles() {
+        use std::sync::atomic::AtomicUsize;
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "openskydive-status-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let home = dir.to_string_lossy().to_string();
+        let read = || -> serde_json::Value {
+            let text = std::fs::read_to_string(dir.join(".openskydive").join("voice-status.json")).unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+
+        let mut s = Status::new(&home);
+        s.flush();
+        assert_eq!(read()["partial"], serde_json::Value::Null);
+
+        // Partials update status.partial and are flushed on each change.
+        assert_eq!(s.user_transcript("open", false), UiUpdate::Partial("open".into()));
+        let doc = read();
+        assert_eq!(doc["partial"], serde_json::json!("open"));
+        assert_eq!(doc["heard"], serde_json::Value::Null);
+        let seq = doc["seq"].as_u64().unwrap();
+        assert_eq!(s.user_transcript("open", false), UiUpdate::None, "unchanged partial");
+        assert_eq!(read()["seq"].as_u64().unwrap(), seq, "no write without a change");
+        assert_eq!(
+            s.user_transcript("open settings", false),
+            UiUpdate::Partial("open settings".into())
+        );
+        assert_eq!(read()["partial"], serde_json::json!("open settings"));
+
+        // The final transcript clears partial, sets heard and notifies.
+        assert_eq!(
+            s.user_transcript("open settings", true),
+            UiUpdate::Heard("open settings".into())
+        );
+        let doc = read();
+        assert_eq!(doc["partial"], serde_json::Value::Null);
+        assert_eq!(doc["heard"], serde_json::json!("open settings"));
+        assert_eq!(doc["seq"].as_u64().unwrap(), seq + 2);
+
+        // TaskUpdated with the same title is deduped (no second notify/print).
+        assert_eq!(s.task_title("open settings"), UiUpdate::None);
+        assert_eq!(read()["seq"].as_u64().unwrap(), seq + 2);
+        // A different title is announced and clears any leftover partial.
+        assert_eq!(s.task_title("something else"), UiUpdate::Heard("something else".into()));
+        assert_eq!(read()["heard"], serde_json::json!("something else"));
+
+        // The same phrase spoken again via final still notifies, and its task
+        // title is deduped again.
+        assert_eq!(s.user_transcript("hello", false), UiUpdate::Partial("hello".into()));
+        assert_eq!(s.user_transcript("hello", true), UiUpdate::Heard("hello".into()));
+        assert_eq!(s.task_title("hello"), UiUpdate::None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_agent_transcripts_act_like_say_without_duplicating_it() {
+        use std::sync::atomic::AtomicUsize;
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "openskydive-agent-status-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let home = dir.to_string_lossy().to_string();
+        let mut s = Status::new(&home);
+
+        // Cumulative agent transcript: only the new suffix is announced.
+        assert_eq!(
+            s.agent_transcript("Opening the", false),
+            UiUpdate::Agent("Opening the".into())
+        );
+        assert_eq!(s.said.as_deref(), Some("Opening the"));
+        assert_eq!(
+            s.agent_transcript("Opening the search field", false),
+            UiUpdate::Agent("search field".into())
+        );
+        assert_eq!(s.said.as_deref(), Some("Opening the search field"));
+        assert_eq!(s.agent_transcript("Opening the search field", true), UiUpdate::None);
+        // The Say event with the same text is not repeated.
+        assert_eq!(s.say("Opening the search field"), UiUpdate::None);
+        assert_eq!(s.said.as_deref(), Some("Opening the search field"));
+
+        // A Say event first suppresses the matching transcript, but a new Say
+        // or a different transcript is still announced.
+        assert_eq!(s.say("Done."), UiUpdate::Agent("Done.".into()));
+        assert_eq!(s.agent_transcript("Done.", true), UiUpdate::None);
+        assert_eq!(s.agent_transcript("Done. Next step.", false), UiUpdate::Agent("Next step.".into()));
+        assert_eq!(s.say("Done."), UiUpdate::Agent("Done.".into()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -50,6 +50,14 @@ impl ClientConfig {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
+/// Playback sink for inbound `voice_out` media frames (kind 3, PCM16 LE
+/// 24 kHz mono). `flush` drops queued audio on stop, interruption or session
+/// end; a sink that kills its audio process restarts lazily on the next frame.
+pub trait VoiceOutSink {
+    fn play(&mut self, pcm: &[u8]);
+    fn flush(&mut self);
+}
+
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
@@ -83,6 +91,8 @@ pub struct Client<T: Transport> {
     /// in memory and acknowledged as shown, but nothing is painted).
     draw: Option<Box<dyn DrawBackend>>,
     draw_board: DrawBoard,
+    /// Inbound agent voice frames (kind 3); None: frames are logged and dropped.
+    voice_out: Option<Box<dyn VoiceOutSink>>,
 }
 
 impl<T: Transport> Client<T> {
@@ -112,6 +122,7 @@ impl<T: Transport> Client<T> {
             results: Vec::new(),
             draw: None,
             draw_board: DrawBoard::new(),
+            voice_out: None,
         }
     }
 
@@ -119,6 +130,18 @@ impl<T: Transport> Client<T> {
     /// board and mirrored to it after every draw line; no input is posted.
     pub fn set_draw_backend(&mut self, backend: Box<dyn DrawBackend>) {
         self.draw = Some(backend);
+    }
+
+    /// Attach the agent-voice playback sink for inbound kind-3 media frames.
+    pub fn set_voice_out(&mut self, sink: Box<dyn VoiceOutSink>) {
+        self.voice_out = Some(sink);
+    }
+
+    /// Drop any queued agent voice audio (stop, interruption, session end).
+    pub fn flush_voice_out(&mut self) {
+        if let Some(sink) = self.voice_out.as_mut() {
+            sink.flush();
+        }
     }
 
     /// The drawings currently on screen (kept for tests and local state).
@@ -306,11 +329,28 @@ impl<T: Transport> Client<T> {
         )
     }
 
-    /// Receive and handle at most one message.
+    /// Receive and handle at most one message. Binary media frames do not
+    /// produce an event: kind 3 (`voice_out`) is passed to the audio sink and
+    /// other frames are logged; text events continue to parse and handle.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let text = match self.t.recv(timeout)? {
-            None | Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            None => return Ok(None),
             Some(Incoming::Closed) => return Err("brain closed the session".into()),
+            Some(Incoming::Binary(frame)) => {
+                match media::decode(&frame) {
+                    Ok((MediaKind::VoiceOut, _ts, _seq, pcm)) => {
+                        if let Some(sink) = self.voice_out.as_mut() {
+                            sink.play(pcm);
+                        } else {
+                            self.log
+                                .push(format!("ignored voice_out frame ({} bytes): no voice sink", pcm.len()));
+                        }
+                    }
+                    Ok((kind, _, _, _)) => self.log.push(format!("ignored binary media kind {}", kind as u8)),
+                    Err(e) => self.log.push(format!("bad binary media frame: {e}")),
+                }
+                return Ok(None);
+            }
             Some(Incoming::Text(t)) => t,
         };
         let event = BrainEvent::parse(&text)?;
@@ -382,7 +422,11 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(_)
+            | BrainEvent::LiveState(_)
+            | BrainEvent::LiveTranscript(_)
+            | BrainEvent::LiveActivity(_)
+            | BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -735,6 +779,7 @@ impl<T: Transport> Client<T> {
             }
         };
         let released = self.release_input();
+        self.flush_voice_out();
         let nack = InputNack {
             scope,
             cmd_ids: self.in_flight.clone(),
@@ -766,6 +811,7 @@ impl<T: Transport> Client<T> {
 impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
         let _ = self.release_input();
+        self.flush_voice_out();
         // Take the drawing layer down with the session.
         let now = self.now();
         let display = self.cfg.scope.display();
