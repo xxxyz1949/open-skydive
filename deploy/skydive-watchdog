@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# skydive-watchdog: keep OpenSkydive alive. Ensures the user services are
+# active and the brain answers on 127.0.0.1:8765; restarts whatever is down.
+set -uo pipefail
+LOG="$HOME/.openskydive/watchdog.log"
+mkdir -p "$HOME/.openskydive"
+log() { echo "$(date '+%F %T') $*" >>"$LOG"; }
+
+ensure() {
+  local u="$1"
+  systemctl --user cat "$u" >/dev/null 2>&1 || return 0 # unit not installed yet
+  if ! systemctl --user is-active --quiet "$u"; then
+    if systemctl --user restart "$u" 2>/dev/null; then log "restarted $u"; else log "FAILED restart $u"; fi
+  fi
+}
+
+ensure openskydive-brain.service
+ensure openskydive-hotkey.service
+ensure openskydive-hud.service
+
+if ! (exec 3<>/dev/tcp/127.0.0.1/8765) 2>/dev/null; then
+  log "brain port 8765 down; restarting openskydive-brain.service"
+  systemctl --user restart openskydive-brain.service 2>/dev/null || log "FAILED brain restart"
+fi
+
+if ! grep -qE '^openskydive-start=' "$HOME/.config/kglobalshortcutsrc" 2>/dev/null; then
+  log "WARN openskydive-start binding missing from kglobalshortcutsrc"
+fi
+exit 0

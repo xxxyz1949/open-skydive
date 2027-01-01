@@ -1,0 +1,13 @@
+[Unit]
+Description=OpenSkydive Ctrl+Space global shortcut (GlobalShortcuts portal)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/systemd-run --user --scope --quiet --unit=app-openskydive-hotkey --collect /home/xxxyz/.local/bin/skydive-hotkey
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=OpenSkydive voice HUD (floating Ferris overlay)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/home/xxxyz/.local/bin/skydive-hud
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=OpenSkydive brain (openskydive serve on 127.0.0.1:8765)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+EnvironmentFile=-/home/xxxyz/.config/openskydive/env
+Type=simple
+WorkingDirectory=/home/xxxyz/open-skydive
+ExecStart=/home/xxxyz/open-skydive/.venv/bin/openskydive serve --runs-dir /home/xxxyz/open-skydive/runs
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

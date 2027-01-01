@@ -1,0 +1,1312 @@
+#!/usr/bin/python3
+"""skydive-hud: a floating Ferris-the-crab HUD for OpenSkydive voice sessions.
+
+A small, undecorated, always-on-top "glass card" overlay that mirrors the
+voice agent state from ~/.openskydive/voice-status.json using the official
+Ferris the crab artwork (Rust mascot, CC0) or, optionally, the official Go
+gopher artwork (CC BY 3.0, Renee French).  No hand-drawn mascot, no emoji.
+
+Layout
+------
+  +--------------------------------------------------+
+  |  (Ferris)   [* 正在听...] 直接说话            x  |
+  |             ----------------------------------   |
+  |             你                                    |
+  |             <last transcript>                     |
+  |             Skydive                               |
+  |             <last reply>                          |
+  |             ! error (only when present)           |
+  |             ( 停止 Ctrl+Esc )                     |
+  +--------------------------------------------------+
+
+States
+------
+  listening     normal Ferris, calm bob, "正在听…" + hint "直接说话"
+  hearing       happy Ferris, excited bob, live `partial` transcript in the
+                "你" row when present, else placeholder "在听你说…"
+  transcribing  gesture Ferris, animated dots, "你" row keeps the last heard
+  working       happy Ferris with a small wobble, animated dots; shows the
+                "你" row, then the "Skydive" row when a reply arrives
+  paused        normal Ferris dimmed, "已暂停" + hint "z z"
+  error         normal Ferris, pill/dot turn red, soft orange error line
+  stopped / no file / dead pid   card hidden
+
+Latest changed transcript line briefly highlights (CSS color transition).
+Show / hide fades the card opacity over ~3 frames instead of popping; data
+is only re-rendered when seq / state / text actually changes.
+
+Mascot artwork
+--------------
+Assets live in ~/.local/share/openskydive/hud/ (see README.txt for sources):
+  Ferris : https://rustacean.net/assets/rustacean-flat-{noshadow,happy,gesture}.svg
+           (rust-lang/rust-artwork, CC0 1.0, Karen Rustad Tolva)
+  Gopher : github.com/golang/website _content/images/gophers/
+           {front,happy,blue,wrench}.svg (CC BY 3.0, Renee French)
+PNGs are pre-rendered from the SVGs with rsvg-convert; if a PNG is missing
+the script falls back to the SVG through GdkPixbuf.
+
+Mascot switch (default: ferris)
+-------------------------------
+  * environment:  SKYDIVE_HUD_MASCOT=gopher   (or ferris)
+  * config file:  ~/.config/openskydive/hud.toml
+                      mascot = "gopher"
+The environment variable wins over the config file.
+
+Interaction
+-----------
+  * "停止  Ctrl+Esc" runs ~/.local/bin/skydive-stop (falls back to sending
+    SIGTERM to the pid from the status file).
+  * "×" hides the card until the next state change / seq increase; clicking
+    the mascot toggles the × button visibility.
+
+On Wayland a client cannot position itself or force keep-above; the window is
+mapped without an activation request and a KWin window rule (title
+"OpenSkydive HUD") pins it at the top center and keeps it above other windows.
+
+Runs as a systemd user service (openskydive-hud.service).  Diagnostics go to
+stderr (the journal); a missing status file just keeps the overlay hidden.
+"""
+import fcntl
+import io
+import json
+import math
+import os
+import signal
+import subprocess
+import sys
+import time
+import warnings
+
+# The default Vulkan renderer can leave corrupted tiles on some virtual GPUs;
+# the GL renderer is crisp, low-CPU and reliable for this tiny overlay.
+os.environ.setdefault("GSK_RENDERER", "gl")
+
+try:
+    import cairo
+except Exception:  # optional; only used to pick a nicer scaling filter
+    cairo = None
+
+try:
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("GdkPixbuf", "2.0")
+    gi.require_version("Pango", "1.0")
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GLibUnix, Gtk, Pango
+except Exception as exc:  # pragma: no cover
+    print(f"[skydive-hud] GTK4/Adw/PyGObject unavailable: {exc}", file=sys.stderr, flush=True)
+    sys.exit(1)
+
+HOME = os.path.expanduser("~")
+STATUS_PATH = os.environ.get("SKYDIVE_HUD_STATUS") or os.path.join(
+    HOME, ".openskydive", "voice-status.json"
+)
+STOP_SCRIPT = os.environ.get("SKYDIVE_HUD_STOP") or os.path.join(
+    HOME, ".local", "bin", "skydive-stop"
+)
+ASSET_DIR = os.environ.get("SKYDIVE_HUD_ASSETS") or os.path.join(
+    HOME, ".local", "share", "openskydive", "hud"
+)
+CONFIG_PATH = os.environ.get("SKYDIVE_HUD_CONFIG") or os.path.join(
+    HOME, ".config", "openskydive", "hud.toml"
+)
+LOCK_PATH = os.environ.get("SKYDIVE_HUD_LOCK") or os.path.join(
+    HOME, ".openskydive", "hud.lock"
+)
+WINDOW_TITLE = "OpenSkydive HUD"
+POLL_MS = 200
+FRAME_MS = 90
+FADE_IN_STEP = 0.36
+FADE_OUT_STEP = 0.42
+
+STATE_ORDER = ("listening", "hearing", "transcribing", "working", "paused")
+STATE_LABELS = {
+    "listening": "正在听…",
+    "hearing": "听到你说话…",
+    "transcribing": "识别中",
+    "working": "执行中",
+    "paused": "已暂停",
+    "stopped": "已停止",
+}
+STATE_HINTS = {
+    "listening": "直接说话",
+    "paused": "z z",
+}
+# States whose label gets animated trailing dots.
+DOTTED_STATES = ("transcribing", "working")
+
+MASCOTS = {
+    "ferris": {
+        "label": "Ferris (Rust)",
+        "poses": {
+            "normal": ("ferris-normal.png", "ferris-normal.svg"),
+            "happy": ("ferris-happy.png", "ferris-happy.svg"),
+            "gesture": ("ferris-gesture.png", "ferris-gesture.svg"),
+            "error": ("ferris-normal.png", "ferris-normal.svg"),
+        },
+        "default": "normal",
+        "states": {
+            "listening": "normal",
+            "hearing": "happy",
+            "transcribing": "gesture",
+            "working": "happy",
+            "paused": "normal",
+        },
+        "box": (112, 76),
+    },
+    "gopher": {
+        "label": "Go Gopher",
+        "poses": {
+            "front": ("gopher-front.png", "gopher-front.svg"),
+            "happy": ("gopher-happy.png", "gopher-happy.svg"),
+            "blue": ("gopher-blue.png", "gopher-blue.svg"),
+            "wrench": ("gopher-wrench.png", "gopher-wrench.svg"),
+            "error": ("gopher-front.png", "gopher-front.svg"),
+        },
+        "default": "front",
+        "states": {
+            "listening": "front",
+            "hearing": "happy",
+            "transcribing": "blue",
+            "working": "wrench",
+            "paused": "front",
+        },
+        "box": (112, 88),
+    },
+}
+
+LEFT_COL_W = 112
+BUBBLE_BASE_TOP = 5
+
+CSS = """
+window.hud-window {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  outline: none;
+}
+.hud-root {
+  background-color: transparent;
+}
+.hud-card {
+  background-color: rgba(27, 20, 17, 0.94);
+  border: 1px solid rgba(247, 76, 0, 0.55);
+  border-radius: 22px;
+  padding: 16px 16px 14px 16px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  font-family: "Noto Sans CJK SC", "Cantarell", "Noto Sans", sans-serif;
+}
+.state-pill {
+  background-color: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 999px;
+  padding: 3px 10px 3px 9px;
+}
+.state-pill.listening { background-color: rgba(56, 189, 248, 0.13); border-color: rgba(56, 189, 248, 0.34); }
+.state-pill.hearing { background-color: rgba(247, 76, 0, 0.16); border-color: rgba(247, 76, 0, 0.44); }
+.state-pill.transcribing { background-color: rgba(167, 139, 250, 0.14); border-color: rgba(167, 139, 250, 0.36); }
+.state-pill.working { background-color: rgba(251, 191, 36, 0.13); border-color: rgba(251, 191, 36, 0.34); }
+.state-pill.paused { background-color: rgba(156, 163, 175, 0.12); border-color: rgba(156, 163, 175, 0.28); }
+.state-pill.error { background-color: rgba(248, 113, 113, 0.15); border-color: rgba(248, 113, 113, 0.42); }
+.state-dot {
+  font-size: 9px;
+  color: #9CA3AF;
+}
+.state-dot.listening { color: #38BDF8; }
+.state-dot.hearing { color: #FF6A1A; }
+.state-dot.transcribing { color: #A78BFA; }
+.state-dot.working { color: #FBBF24; }
+.state-dot.paused { color: #9CA3AF; }
+.state-dot.error { color: #F87171; }
+.state-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #F7F2EE;
+}
+.state-hint {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #A89C94;
+}
+.divider {
+  background-color: rgba(255, 255, 255, 0.09);
+  min-height: 1px;
+}
+.speaker-you {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #9C918A;
+}
+.speaker-sky {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #F0743A;
+}
+.transcript {
+  font-size: 13px;
+  font-weight: 500;
+  color: #F3EFEA;
+  transition: color 600ms ease-out;
+}
+.transcript.dim {
+  font-weight: 400;
+  color: #9C918A;
+}
+.transcript-reply {
+  font-size: 13px;
+  font-weight: 500;
+  color: #F5EFEA;
+  transition: color 600ms ease-out;
+}
+.transcript.flash,
+.transcript-reply.flash {
+  color: #FFB98F;
+}
+.error-line {
+  font-size: 11px;
+  font-weight: 500;
+  color: #FF8A6B;
+}
+.stop-button {
+  background-color: rgba(255, 255, 255, 0.045);
+  background-image: none;
+  color: #B7ABA3;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 999px;
+  padding: 3px 12px;
+  min-height: 0;
+  min-width: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  box-shadow: none;
+  text-shadow: none;
+  outline: none;
+}
+.stop-button:hover {
+  background-color: rgba(247, 76, 0, 0.20);
+  border-color: rgba(247, 76, 0, 0.55);
+  color: #FFE3D2;
+}
+.stop-button:active {
+  background-color: rgba(247, 76, 0, 0.32);
+  color: #FFFFFF;
+}
+.stop-button:focus {
+  outline: none;
+  box-shadow: none;
+}
+.close-button {
+  background-color: transparent;
+  background-image: none;
+  color: #8A7F78;
+  border: none;
+  border-radius: 999px;
+  padding: 0;
+  min-height: 22px;
+  min-width: 22px;
+  font-size: 15px;
+  font-weight: 600;
+  box-shadow: none;
+  text-shadow: none;
+  outline: none;
+}
+.close-button:hover {
+  background-color: rgba(255, 255, 255, 0.09);
+  color: #F3EFEA;
+}
+.close-button:active {
+  background-color: rgba(255, 255, 255, 0.15);
+  color: #FFFFFF;
+}
+.close-button:focus {
+  outline: none;
+  box-shadow: none;
+}
+"""
+
+
+def log(msg):
+    print(f"[skydive-hud] {msg}", file=sys.stderr, flush=True)
+
+
+def ensure_display_env():
+    """Fill in WAYLAND_DISPLAY / DISPLAY when launched from a bare env."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    os.environ.setdefault("XDG_RUNTIME_DIR", runtime)
+
+    wl = os.environ.get("WAYLAND_DISPLAY")
+    if wl:
+        sock = wl if os.path.isabs(wl) else os.path.join(runtime, wl)
+        if not os.path.exists(sock):
+            os.environ.pop("WAYLAND_DISPLAY", None)
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        for name in ("wayland-0", "wayland-1"):
+            if os.path.exists(os.path.join(runtime, name)):
+                os.environ["WAYLAND_DISPLAY"] = name
+                break
+
+    disp = os.environ.get("DISPLAY")
+    if disp and disp.startswith(":") and disp[1:].split(".")[0].isdigit():
+        num = disp[1:].split(".")[0]
+        if not os.path.exists(f"/tmp/.X11-unix/X{num}"):
+            os.environ.pop("DISPLAY", None)
+    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        if os.path.exists("/tmp/.X11-unix/X0"):
+            os.environ["DISPLAY"] = ":0"
+    return bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
+
+
+def resolve_mascot():
+    """Pick the mascot: env SKYDIVE_HUD_MASCOT > ~/.config/openskydive/hud.toml."""
+    choice = os.environ.get("SKYDIVE_HUD_MASCOT", "").strip().lower()
+    if not choice:
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+                for raw_line in fh:
+                    line = raw_line.split("#", 1)[0].strip()
+                    if not line or line.startswith("[") or "=" not in line:
+                        continue
+                    key, value = (part.strip() for part in line.split("=", 1))
+                    if key.lower() in ("mascot", "mascot_name"):
+                        choice = value.strip().strip('"').strip("'").lower()
+                        break
+        except OSError:
+            pass
+    if choice in ("gopher", "go", "golang"):
+        return "gopher"
+    if choice in ("", "ferris", "rust", "crab"):
+        return "ferris"
+    log(f"unknown mascot {choice!r}; using ferris")
+    return "ferris"
+
+
+def read_status(path):
+    """Return a normalized status dict.  Raises OSError / ValueError."""
+    with open(path, "r", encoding="utf-8") as fh:
+        raw = fh.read()
+    mtime = os.path.getmtime(path)
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("status JSON is not an object")
+
+    def as_text(value):
+        if value is None:
+            return None
+        text = str(value).strip()
+        return text or None
+
+    try:
+        seq = int(data.get("seq", 0))
+    except (TypeError, ValueError):
+        seq = 0
+    try:
+        updated = float(data.get("updated"))
+    except (TypeError, ValueError):
+        updated = mtime
+    try:
+        pid = int(data.get("pid", 0))
+    except (TypeError, ValueError):
+        pid = 0
+    return {
+        "seq": seq,
+        "state": str(data.get("state") or "").strip().lower(),
+        "heard": as_text(data.get("heard")),
+        "partial": as_text(data.get("partial")),
+        "said": as_text(data.get("said")),
+        "error": as_text(data.get("error")),
+        "pid": pid,
+        "updated": updated,
+        "mtime": mtime,
+    }
+
+
+def pid_alive(pid):
+    if not pid or pid <= 1:
+        return True  # unknown pid: never hide based on it
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            stat = fh.read()
+        # Process state is the single letter after the final ") ".
+        rparen = stat.rfind(b")")
+        if rparen != -1 and stat[rparen + 2:rparen + 3] == b"Z":
+            return False  # zombie: the voice session is gone
+    except OSError:
+        pass
+    return True
+
+
+def _iter_hud_pids():
+    """Yield other live processes running this same skydive-hud script."""
+    me = os.getpid()
+    try:
+        script = os.path.realpath(os.path.abspath(__file__))
+    except NameError:
+        return
+    script_base = os.path.basename(script)
+    uid = os.getuid()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid <= 1 or pid == me:
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            continue
+        args = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+        matched = False
+        for arg in args[1:]:
+            if os.path.basename(arg) != script_base:
+                continue
+            try:
+                if os.path.realpath(arg) == script:
+                    matched = True
+                    break
+            except OSError:
+                pass
+        if not matched:
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != uid or not pid_alive(pid):
+                continue
+        except OSError:
+            continue
+        yield pid
+
+
+def _read_lock_pid():
+    try:
+        with open(LOCK_PATH, "r", encoding="utf-8") as fh:
+            parts = fh.read().split()
+        return int(parts[0]) if parts else 0
+    except (OSError, ValueError):
+        return 0
+
+
+def _terminate_pids(pids):
+    """Ask old HUD instances to exit, escalating to SIGKILL after 3 s."""
+    me = os.getpid()
+    targets = [
+        p for p in dict.fromkeys(pids)
+        if p and p > 1 and p != me and pid_alive(p)
+    ]
+    if not targets:
+        return
+    for pid in targets:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            log(f"replacing old HUD instance pid {pid}")
+        except OSError:
+            pass
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if not any(pid_alive(p) for p in targets):
+            return
+        time.sleep(0.05)
+    for pid in targets:
+        if pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+                log(f"killed unresponsive old HUD instance pid {pid}")
+            except OSError:
+                pass
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and any(pid_alive(p) for p in targets):
+        time.sleep(0.02)
+
+
+def acquire_instance_lock():
+    """Take the HUD lock, replacing any existing instance instead of exiting.
+
+    systemd's Type=simple unit must keep its main process in the foreground;
+    forwarding to an already-running Gtk.Application and exiting 0 made the
+    service look dead and triggered the watchdog every minute.
+    """
+    os.makedirs(os.path.dirname(LOCK_PATH) or ".", exist_ok=True)
+    fd = None
+    for _attempt in range(8):
+        fd = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            lock_pid = _read_lock_pid()
+            os.close(fd)
+            fd = None
+            stale = list(_iter_hud_pids())
+            if lock_pid:
+                stale.append(lock_pid)
+            if not stale:
+                time.sleep(0.1)
+                continue
+            _terminate_pids(stale)
+            continue
+        break
+    if fd is None:
+        fd = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            log("could not acquire HUD lock; continuing anyway")
+    # Sweep legacy instances that predate the lock file.
+    _terminate_pids(list(_iter_hud_pids()))
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        os.fsync(fd)
+    except OSError:
+        pass
+    return fd
+
+
+def load_pixbuf(candidates, target_w, target_h, ss=2):
+    """Load the first available image, pre-scaled to ~2x its logical box."""
+    tw, th = max(2, int(target_w * ss)), max(2, int(target_h * ss))
+    for path in candidates:
+        if not os.path.isfile(path):
+            continue
+        try:
+            if path.lower().endswith(".png"):
+                return GdkPixbuf.Pixbuf.new_from_file_at_scale(path, tw, th, True)
+            # SVG fallback through GdkPixbuf's SVG loader.
+            pb = GdkPixbuf.Pixbuf.new_from_file(path)
+            w0, h0 = pb.get_width(), pb.get_height()
+            if w0 <= 0 or h0 <= 0:
+                continue
+            s = min(tw / w0, th / h0)
+            nw, nh = max(1, int(round(w0 * s))), max(1, int(round(h0 * s)))
+            return pb.scale_simple(nw, nh, GdkPixbuf.InterpType.BILINEAR)
+        except Exception as exc:
+            log(f"failed to load mascot image {path}: {exc}")
+    return None
+
+
+class MascotView(Gtk.DrawingArea):
+    """Draws the mascot artwork scaled to fit its box, preserving aspect."""
+
+    def __init__(self, box_w, box_h):
+        super().__init__()
+        self.pixbuf = None
+        self.surface = None
+        self.set_content_width(box_w)
+        self.set_content_height(box_h)
+        self.set_halign(Gtk.Align.START)
+        self.set_valign(Gtk.Align.START)
+        self.set_draw_func(self._draw)
+
+    def set_pixbuf(self, pixbuf):
+        if pixbuf is self.pixbuf:
+            return
+        self.pixbuf = pixbuf
+        self.surface = None
+        if pixbuf is not None and cairo is not None:
+            try:
+                ok, buf = pixbuf.save_to_bufferv("png", [], [])
+                if ok and buf:
+                    self.surface = cairo.ImageSurface.create_from_png(io.BytesIO(buf))
+            except Exception as exc:
+                log(f"cairo surface conversion failed: {exc}")
+        self.queue_draw()
+
+    def _draw(self, _area, cr, width, height):
+        if width <= 0 or height <= 0:
+            return
+        if self.surface is not None:
+            pw, ph = self.surface.get_width(), self.surface.get_height()
+        elif self.pixbuf is not None:
+            pw, ph = self.pixbuf.get_width(), self.pixbuf.get_height()
+        else:
+            return
+        if pw <= 0 or ph <= 0:
+            return
+        s = min(width / pw, height / ph)
+        dw, dh = pw * s, ph * s
+        cr.save()
+        cr.translate((width - dw) / 2.0, (height - dh) / 2.0)
+        cr.scale(s, s)
+        if self.surface is not None:
+            cr.set_source_surface(self.surface, 0.0, 0.0)
+            cr.get_source().set_filter(cairo.FILTER_GOOD)
+        else:  # fallback when pycairo is unavailable
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                Gdk.cairo_set_source_pixbuf(cr, self.pixbuf, 0.0, 0.0)
+        cr.paint()
+        cr.restore()
+
+
+class Hud:
+    def __init__(self, app):
+        self.app = app
+        self.mascot_name = resolve_mascot()
+        self.spec = MASCOTS[self.mascot_name]
+        self.textures = {}
+        self.current_pose = None
+        self.last_sig = None
+        self.last_data = None
+        self.dismissed_key = None
+        self.parse_error_since = None
+
+        # Visibility / fade state.
+        self.desired_visible = False
+        self.mapped = False
+        self.fade = 0.0
+        self.fade_dir = 0
+
+        # Content state.
+        self.state = "listening"
+        self.anim_state = "listening"
+        self.has_error = False
+        self.state_base = ""
+        self._pill_class = None
+
+        # Animation caches.
+        self._last_top = None
+        self._last_start = None
+        self._last_op = None
+        self._flash_source = None
+        self.children = []
+
+        self._load_assets()
+        self._build_ui()
+        self._apply_css()
+
+    # ---------- assets ----------
+    def _load_assets(self):
+        box_w, box_h = self.spec["box"]
+        for name, files in self.spec["poses"].items():
+            cands = [os.path.join(ASSET_DIR, f) for f in files]
+            pb = load_pixbuf(cands, box_w, box_h)
+            if pb is not None:
+                self.textures[name] = pb
+        if not self.textures:
+            log(f"no {self.mascot_name} mascot artwork found in {ASSET_DIR}")
+        log(f"mascot: {self.spec['label']} ({len(self.textures)} poses)")
+
+    # ---------- UI ----------
+    def _make_label(self, css_class, lines, max_chars):
+        label = Gtk.Label(label="")
+        label.add_css_class(css_class)
+        label.set_xalign(0.0)
+        label.set_hexpand(True)
+        label.set_wrap(True)
+        label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        label.set_lines(lines)
+        label.set_ellipsize(Pango.EllipsizeMode.END)
+        label.set_max_width_chars(max_chars)
+        return label
+
+    def _build_ui(self):
+        spec = self.spec
+        box_w, box_h = spec["box"]
+
+        win = Adw.ApplicationWindow(application=self.app)
+        win.set_title(WINDOW_TITLE)
+        win.set_decorated(False)
+        win.set_resizable(False)
+        win.set_default_size(400, 184)
+        win.add_css_class("hud-window")
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        outer.add_css_class("hud-root")
+        outer.set_margin_top(8)
+        outer.set_margin_bottom(12)
+        outer.set_margin_start(10)
+        outer.set_margin_end(10)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        card.add_css_class("hud-card")
+        card.set_size_request(380, 116)
+        outer.append(card)
+
+        # Left column: official mascot artwork in a Gtk.Picture.
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        left.set_size_request(LEFT_COL_W, -1)
+        left.set_valign(Gtk.Align.CENTER)
+        left.set_halign(Gtk.Align.START)
+
+        stage = Gtk.Overlay()
+        stage.set_size_request(LEFT_COL_W, box_h + 12)
+        stage.set_halign(Gtk.Align.CENTER)
+        stage.set_valign(Gtk.Align.CENTER)
+
+        picture = MascotView(box_w, box_h)
+        picture.set_margin_top(BUBBLE_BASE_TOP)
+        picture.set_margin_start((LEFT_COL_W - box_w) // 2)
+        stage.set_child(picture)
+
+        if not self.textures:
+            missing = Gtk.Label(label=f"{spec['label']} artwork missing")
+            missing.add_css_class("state-hint")
+            missing.set_halign(Gtk.Align.CENTER)
+            missing.set_valign(Gtk.Align.CENTER)
+            stage.add_overlay(missing)
+
+        left.append(stage)
+
+        # Clicking the mascot toggles the × button.
+        click = Gtk.GestureClick()
+        click.set_button(1)
+        click.connect("pressed", self._on_mascot_pressed)
+        stage.add_controller(click)
+        for widget in (stage, picture):
+            try:
+                widget.set_cursor_from_name("pointer")
+            except Exception:
+                pass
+
+        # Right column.
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        right.set_hexpand(True)
+        right.set_valign(Gtk.Align.CENTER)
+
+        # Header: state pill + optional hint + close button.
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+        header.set_valign(Gtk.Align.CENTER)
+
+        pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        pill.add_css_class("state-pill")
+        pill.set_valign(Gtk.Align.CENTER)
+
+        dot = Gtk.Label(label="●")
+        dot.add_css_class("state-dot")
+        dot.set_valign(Gtk.Align.CENTER)
+
+        state_label = Gtk.Label(label="")
+        state_label.add_css_class("state-label")
+        state_label.set_valign(Gtk.Align.CENTER)
+        state_label.set_xalign(0.0)
+
+        pill.append(dot)
+        pill.append(state_label)
+
+        hint_label = Gtk.Label(label="")
+        hint_label.add_css_class("state-hint")
+        hint_label.set_valign(Gtk.Align.CENTER)
+        hint_label.set_xalign(0.0)
+        hint_label.set_visible(False)
+
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+
+        close_btn = Gtk.Button(label="×")
+        close_btn.add_css_class("close-button")
+        close_btn.set_valign(Gtk.Align.CENTER)
+        close_btn.set_halign(Gtk.Align.END)
+        close_btn.set_can_focus(False)
+        close_btn.connect("clicked", self._on_close)
+
+        header.append(pill)
+        header.append(hint_label)
+        header.append(spacer)
+        header.append(close_btn)
+
+        divider = Gtk.Box()
+        divider.add_css_class("divider")
+        divider.set_hexpand(True)
+        divider.set_margin_top(8)
+        divider.set_margin_bottom(7)
+
+        # Transcript rows.
+        def make_row(speaker, speaker_class, value_class):
+            row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            row.set_hexpand(True)
+            sp = Gtk.Label(label=speaker)
+            sp.add_css_class(speaker_class)
+            sp.set_xalign(0.0)
+            sp.set_halign(Gtk.Align.START)
+            val = self._make_label(value_class, 2, 26)
+            row.append(sp)
+            row.append(val)
+            return row, val
+
+        heard_row, heard_value = make_row("你", "speaker-you", "transcript")
+        said_row, said_value = make_row("Skydive", "speaker-sky", "transcript-reply")
+        heard_row.set_visible(False)
+        said_row.set_visible(False)
+
+        rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        rows.set_hexpand(True)
+        rows.append(heard_row)
+        rows.append(said_row)
+
+        error_label = self._make_label("error-line", 2, 30)
+        error_label.set_margin_top(6)
+        error_label.set_visible(False)
+
+        stop_btn = Gtk.Button(label="停止  Ctrl+Esc")
+        stop_btn.add_css_class("stop-button")
+        stop_btn.set_halign(Gtk.Align.START)
+        stop_btn.set_valign(Gtk.Align.CENTER)
+        stop_btn.set_margin_top(10)
+        stop_btn.set_can_focus(False)
+        stop_btn.connect("clicked", self._on_stop)
+
+        right.append(header)
+        right.append(divider)
+        right.append(rows)
+        right.append(error_label)
+        right.append(stop_btn)
+
+        card.append(left)
+        card.append(right)
+        if hasattr(win, "set_content"):
+            win.set_content(outer)  # Adw.ApplicationWindow
+        else:
+            win.set_child(outer)
+
+        self.window = win
+        self.root = outer
+        self.card = card
+        self.pill = pill
+        self.dot = dot
+        self.state_label = state_label
+        self.hint_label = hint_label
+        self.close_btn = close_btn
+        self.divider = divider
+        self.heard_row = heard_row
+        self.heard_value = heard_value
+        self.said_row = said_row
+        self.said_value = said_value
+        self.error_label = error_label
+        self.stop_btn = stop_btn
+        self.picture = picture
+        self.stage = stage
+        self._set_pose(self.spec["default"])
+
+    def _apply_css(self):
+        provider = Gtk.CssProvider()
+        try:
+            provider.load_from_string(CSS)
+        except Exception as exc:
+            log(f"CSS load failed: {exc}")
+            return
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_USER
+            )
+
+    # ---------- actions ----------
+    def _on_mascot_pressed(self, _gesture, _n_press, _x, _y):
+        self.close_btn.set_visible(not self.close_btn.get_visible())
+
+    def _on_close(self, _btn=None):
+        if self.last_data is not None:
+            self.dismissed_key = self._key(self.last_data)
+        self._request_hide()
+
+    def _on_stop(self, _btn=None):
+        if self.last_data is not None:
+            self.dismissed_key = self._key(self.last_data)
+        self._request_hide()
+        if not self._spawn_stop():
+            self._kill_status_pid()
+
+    def _spawn_stop(self):
+        if not (os.path.isfile(STOP_SCRIPT) and os.access(STOP_SCRIPT, os.X_OK)):
+            log(f"stop script missing or not executable: {STOP_SCRIPT}")
+            return False
+        try:
+            proc = subprocess.Popen(
+                [STOP_SCRIPT],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except OSError as exc:
+            log(f"failed to run stop script: {exc}")
+            return False
+        self.children.append(proc)
+        return True
+
+    def _reap_children(self):
+        if self.children:
+            self.children = [p for p in self.children if p.poll() is None]
+
+    def _kill_status_pid(self):
+        pid = (self.last_data or {}).get("pid") or 0
+        if pid and pid > 1:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                log(f"sent SIGTERM to voice session pid {pid}")
+            except OSError as exc:
+                log(f"failed to kill voice session pid {pid}: {exc}")
+        else:
+            log("no voice session pid available to stop")
+
+    # ---------- visibility / fade ----------
+    @staticmethod
+    def _key(data):
+        return (
+            data["seq"],
+            data["state"],
+            data["updated"],
+            data["heard"],
+            data["said"],
+            data["error"],
+        )
+
+    def _request_show(self):
+        self.desired_visible = True
+        if not self.mapped:
+            self.fade = 0.12
+            self.root.set_opacity(self.fade)
+            self.window.set_visible(True)
+            self.mapped = True
+            self._animate(time.monotonic())
+        self.fade_dir = 1
+
+    def _request_hide(self):
+        self.desired_visible = False
+        if self.mapped:
+            self.fade_dir = -1
+
+    def _tick_fade(self):
+        if not self.mapped:
+            return
+        if self.fade_dir > 0:
+            self.fade = min(1.0, self.fade + FADE_IN_STEP)
+            self.root.set_opacity(self.fade)
+            if self.fade >= 1.0:
+                self.fade_dir = 0
+        elif self.fade_dir < 0:
+            self.fade = max(0.0, self.fade - FADE_OUT_STEP)
+            self.root.set_opacity(self.fade)
+            if self.fade <= 0.0:
+                self.fade_dir = 0
+                self.window.set_visible(False)
+                self.mapped = False
+
+    # ---------- animation ----------
+    def _set_pose(self, name):
+        if name not in self.textures:
+            fallback = self.spec["default"]
+            if fallback in self.textures:
+                name = fallback
+            elif self.textures:
+                name = next(iter(self.textures))
+            else:
+                return
+        if name == self.current_pose:
+            return
+        self.current_pose = name
+        self.picture.set_pixbuf(self.textures[name])
+
+    def _apply_pose(self):
+        if self.has_error:
+            name = "error"
+        else:
+            name = self.spec["states"].get(self.anim_state, self.spec["default"])
+        self._set_pose(name)
+
+    def _update_state_label(self, t):
+        base = self.state_base or ""
+        if self.anim_state in DOTTED_STATES and base:
+            txt = base + "." * (1 + int(t * 3.0) % 3)
+        else:
+            txt = base
+        if self.state_label.get_text() != txt:
+            self.state_label.set_text(txt)
+
+    def _animate(self, t):
+        if not self.mapped:
+            return
+        anim = self.anim_state
+        if anim == "hearing":
+            bob = math.sin(t * 2.0 * math.pi / 0.9) * 3.5
+            wobble = 0.0
+            op = 1.0
+        elif anim == "working":
+            bob = math.sin(t * 8.0) * 3.0
+            wobble = math.sin(t * 8.0) * 2.0
+            op = 0.94 + 0.06 * math.sin(t * 6.0)
+        elif anim == "transcribing":
+            bob = math.sin(t * 2.0 * math.pi / 3.0) * 1.8
+            wobble = 0.0
+            op = 0.88 + 0.12 * (0.5 + 0.5 * math.sin(t * 2.0 * math.pi / 2.2))
+        elif anim == "paused":
+            bob = math.sin(t * 2.0 * math.pi / 4.6) * 1.4
+            wobble = 0.0
+            op = 0.42
+        else:  # listening / unknown
+            bob = math.sin(t * 2.0 * math.pi / 2.6) * 2.8
+            wobble = 0.0
+            op = 0.90 + 0.10 * (0.5 + 0.5 * math.sin(t * 2.0 * math.pi / 3.2))
+
+        if self.has_error and anim != "paused":
+            bob = math.sin(t * 2.0 * math.pi / 3.0) * 1.6
+            wobble = 0.0
+            op = 0.84 + 0.16 * (0.5 + 0.5 * math.sin(t * 6.0))
+
+        base_start = (LEFT_COL_W - self.spec["box"][0]) // 2
+        top = max(1, int(round(BUBBLE_BASE_TOP + bob)))
+        start = max(0, int(round(base_start + wobble)))
+        if top != self._last_top:
+            self.picture.set_margin_top(top)
+            self._last_top = top
+        if start != self._last_start:
+            self.picture.set_margin_start(start)
+            self._last_start = start
+
+        op = max(0.0, min(1.0, op))
+        if self._last_op is None or abs(op - self._last_op) > 0.01:
+            self.picture.set_opacity(op)
+            self._last_op = op
+
+        self._update_state_label(t)
+
+    # ---------- content ----------
+    def _flash(self, labels):
+        for label in (self.heard_value, self.said_value):
+            label.remove_css_class("flash")
+        for label in labels:
+            label.add_css_class("flash")
+        if self._flash_source is not None:
+            try:
+                GLib.source_remove(self._flash_source)
+            except Exception:
+                pass
+        self._flash_source = GLib.timeout_add(1100, self._unflash)
+
+    def _unflash(self):
+        self._flash_source = None
+        self.heard_value.remove_css_class("flash")
+        self.said_value.remove_css_class("flash")
+        return False
+
+    def _set_pill_color(self, key):
+        if self._pill_class == key:
+            return
+        for widget in (self.pill, self.dot):
+            if self._pill_class:
+                widget.remove_css_class(self._pill_class)
+            if key:
+                widget.add_css_class(key)
+        self._pill_class = key
+
+    def _render(self, data):
+        sig = (
+            data["seq"], data["state"], data["heard"], data["partial"],
+            data["said"], data["error"],
+        )
+        if sig == self.last_sig:
+            return
+        prev = self.last_data
+        self.last_sig = sig
+
+        state = data["state"]
+        heard = data["heard"]
+        partial = data["partial"]
+        said = data["said"]
+        error = data["error"]
+
+        self.state = state
+        self.anim_state = state if state in STATE_ORDER else "listening"
+        self.has_error = bool(error)
+        self.state_base = STATE_LABELS.get(self.anim_state, state or "等待中")
+        self._update_state_label(time.monotonic())
+
+        # State pill tint: red when there is an error, otherwise the state color.
+        color_key = "error" if error else self.anim_state
+        self._set_pill_color(color_key)
+
+        hint = STATE_HINTS.get(self.anim_state, "")
+        if hint:
+            self.hint_label.set_text(hint)
+            self.hint_label.set_visible(True)
+        else:
+            self.hint_label.set_visible(False)
+
+        # "你" row: live partial transcript wins while hearing; otherwise
+        # keep the last final heard text for working/listening/transcribing.
+        if state == "hearing" and partial:
+            self.heard_value.set_text(partial)
+            self.heard_value.remove_css_class("dim")
+            self.heard_row.set_visible(True)
+        elif heard:
+            self.heard_value.set_text(heard)
+            self.heard_value.remove_css_class("dim")
+            self.heard_row.set_visible(True)
+        elif state in ("hearing", "transcribing"):
+            self.heard_value.set_text("在听你说…")
+            self.heard_value.add_css_class("dim")
+            self.heard_row.set_visible(True)
+        else:
+            self.heard_row.set_visible(False)
+
+        # "Skydive" row.
+        if said:
+            self.said_value.set_text(said)
+            self.said_row.set_visible(True)
+        else:
+            self.said_row.set_visible(False)
+
+        # Error line.
+        if error:
+            self.error_label.set_text(f"⚠ {error}")
+            self.error_label.set_visible(True)
+        else:
+            self.error_label.set_visible(False)
+
+        # Highlight the line that just changed.
+        flash = []
+        if prev is not None:
+            if heard and heard != prev.get("heard"):
+                flash.append(self.heard_value)
+            if said and said != prev.get("said"):
+                flash.append(self.said_value)
+        if flash:
+            self._flash(flash)
+        elif self._flash_source is None:
+            self.heard_value.remove_css_class("flash")
+            self.said_value.remove_css_class("flash")
+
+        self._apply_pose()
+        self.window.set_title(WINDOW_TITLE)
+        self._animate(time.monotonic())
+
+    # ---------- polling ----------
+    def poll(self):
+        self._reap_children()
+        try:
+            try:
+                data = read_status(STATUS_PATH)
+            except FileNotFoundError:
+                self.parse_error_since = None
+                self._request_hide()
+                return True
+            except (OSError, ValueError, json.JSONDecodeError):
+                # Usually a half-written file: keep the last view briefly.
+                now = time.time()
+                if self.parse_error_since is None:
+                    self.parse_error_since = now
+                if now - self.parse_error_since > 1.5:
+                    self._request_hide()
+                return True
+
+            self.parse_error_since = None
+            self._render(data)
+            self.last_data = data
+
+            state = data["state"]
+            now = time.time()
+            age = now - data["updated"] if data["updated"] else 0.0
+            if age < 0:
+                age = 0.0
+
+            if state == "stopped" and age >= 0.0:
+                self._request_hide()
+                return True
+            if state != "stopped" and not pid_alive(data["pid"]):
+                self._request_hide()
+                return True
+
+            key = self._key(data)
+            if self.dismissed_key is not None:
+                if key == self.dismissed_key:
+                    self._request_hide()
+                    return True
+                self.dismissed_key = None
+
+            self._request_show()
+        except Exception as exc:  # keep the HUD alive on unexpected data
+            log(f"poll error: {exc!r}")
+        return True
+
+    def tick(self):
+        if self.mapped:
+            now = time.monotonic()
+            self._tick_fade()
+            if self.mapped:
+                self._animate(now)
+        return True
+
+    def start(self):
+        self._hide_now()
+        GLib.timeout_add(POLL_MS, self.poll)
+        GLib.timeout_add(FRAME_MS, self.tick)
+        self.poll()
+
+    def _hide_now(self):
+        self.desired_visible = False
+        self.fade = 0.0
+        self.fade_dir = 0
+        self.root.set_opacity(0.0)
+        if self.mapped:
+            self.window.set_visible(False)
+            self.mapped = False
+
+
+class HudApp(Adw.Application):
+    def __init__(self):
+        super().__init__(
+            application_id="org.openskydive.Hud",
+            # Always own a distinct process: the service must stay in the
+            # foreground instead of forwarding to another instance and exiting.
+            flags=Gio.ApplicationFlags.NON_UNIQUE,
+        )
+        self.hud = None
+
+    def do_activate(self):
+        if self.hud is None:
+            try:
+                Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+            except Exception:
+                pass
+            self.hud = Hud(self)
+            self.hud.start()
+
+
+def main():
+    # Keep the fd referenced for the lifetime of the process.
+    lock_fd = acquire_instance_lock()
+    log(f"started (pid {os.getpid()})")
+    if not ensure_display_env():
+        log("no Wayland or X11 display available; will retry")
+        while True:  # stay quiet; retry until a display shows up
+            time.sleep(3)
+            if ensure_display_env():
+                break
+
+    app = HudApp()
+
+    def _quit(*_args):
+        app.quit()
+        return False
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, _quit)
+        except Exception:
+            pass
+
+    try:
+        return app.run(None)
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as exc:
+        log(f"fatal: {exc!r}")
+        sys.exit(1)

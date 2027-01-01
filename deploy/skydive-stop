@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Stop a running OpenSkydive client session (the brain server stays up for MCP).
+# In-session you can also press the bound stop shortcut (Ctrl+Esc) or Esc twice on X11.
+set -euo pipefail
+pkill -f 'openskydive-linux' && echo "skydive client stopped" || echo "no skydive client running"

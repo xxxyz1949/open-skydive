@@ -1,0 +1,589 @@
+#!/usr/bin/env python3
+"""OpenSkydive-on-Linux acceptance check.
+
+Prints PASS/FAIL/WARN lines with evidence and exits 0 only if no critical
+check fails. HUD is reported as WARN while the HUD agent is still finishing.
+"""
+import glob
+import json
+import os
+import py_compile
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HOME = Path.home()
+REPO = HOME / "open-skydive"
+CLIENTS = REPO / "clients"
+BIN = CLIENTS / "target/release/openskydive-linux"
+OPEN_SKYDIVE_DIR = HOME / ".openskydive"
+TUI_PLUGIN = HOME / ".config/opencode/plugins/skydive-tui/tui.js"
+WATCHDOG = HOME / ".local/bin/skydive-watchdog"
+WATCHDOG_LOG = OPEN_SKYDIVE_DIR / "watchdog.log"
+VOICE_STATUS = OPEN_SKYDIVE_DIR / "voice-status.json"
+CONFIG_TOML = HOME / ".config/openskydive/config.toml"
+CONFIG_ENV = HOME / ".config/openskydive/env"
+BRAIN_UNIT = HOME / ".config/systemd/user/openskydive-brain.service"
+KGLOBAL = HOME / ".config/kglobalshortcutsrc"
+HOTKEY_LOG = OPEN_SKYDIVE_DIR / "hotkey.log"
+TIMER = "openskydive-watchdog.timer"
+
+# Mirror the interactive shell PATH (~/.bashrc) for non-interactive runs.
+os.environ["PATH"] = ":".join([
+    str(HOME / ".cargo/bin"),
+    str(HOME / ".npm-global/bin"),
+    str(HOME / ".local/bin"),
+    str(HOME / ".opencode/bin"),
+    os.environ.get("PATH", ""),
+])
+
+results = []
+
+
+def record(level, name, evidence):
+    results.append((level, name, evidence))
+    line = f"{level} [{name}] {evidence}".replace("\n", " | ")
+    print(line, flush=True)
+
+
+def ok(name, evidence):
+    record("PASS", name, evidence)
+
+
+def fail(name, evidence):
+    record("FAIL", name, evidence)
+
+
+def warn(name, evidence):
+    record("WARN", name, evidence)
+
+
+def run(cmd, timeout=60, cwd=None, env=None):
+    try:
+        p = subprocess.run(
+            cmd, cwd=cwd, env=env, text=True, capture_output=True, timeout=timeout
+        )
+        return p.returncode, (p.stdout or ""), (p.stderr or "")
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        return 124, out, err + f"\n[timeout after {timeout}s]"
+    except FileNotFoundError as e:
+        return 127, "", str(e)
+
+
+def systemctl(*args):
+    rc, out, err = run(["systemctl", "--user", *args], timeout=20)
+    return rc, out.strip(), err.strip()
+
+
+def tail(text, n=1):
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return " / ".join(lines[-n:]) if lines else "(empty)"
+
+
+# ---------------------------------------------------------------- services
+def check_services():
+    # brain
+    rc_a, act, _ = systemctl("is-active", "openskydive-brain.service")
+    rc_e, ena, _ = systemctl("is-enabled", "openskydive-brain.service")
+    ev = f"is-active={act or '?'} is-enabled={ena or '?'}"
+    (ok if act == "active" and ena == "enabled" else fail)("services/brain", ev)
+
+    # hotkey
+    rc_a, act, _ = systemctl("is-active", "openskydive-hotkey.service")
+    rc_e, ena, _ = systemctl("is-enabled", "openskydive-hotkey.service")
+    ev = f"is-active={act or '?'} is-enabled={ena or '?'}"
+    (ok if act == "active" and ena == "enabled" else fail)("services/hotkey", ev)
+
+    # hud (reported; WARN if inactive / not installed while HUD agent finishes)
+    hud_unit = HOME / ".config/systemd/user/openskydive-hud.service"
+    rc_cat, _, _ = systemctl("cat", "openskydive-hud.service")
+    installed = rc_cat == 0 or hud_unit.exists()
+    rc_a, act, _ = systemctl("is-active", "openskydive-hud.service")
+    act = act or "unknown"
+    hud_procs = []
+    for p in Path("/proc").iterdir():
+        if p.name.isdigit():
+            try:
+                cmd = (p / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+                if "/skydive-hud" in cmd and "python" in cmd:
+                    hud_procs.append(f"pid {p.name}")
+            except OSError:
+                pass
+    proc_note = f"hud_processes={hud_procs or 'none'}"
+    if installed:
+        rc_e, ena, _ = systemctl("is-enabled", "openskydive-hud.service")
+        if act == "active":
+            ok("services/hud", f"is-active=active is-enabled={ena or '?'} unit_file={hud_unit} {proc_note}")
+        else:
+            warn("services/hud", f"is-active={act} is-enabled={ena or '?'} unit_file={hud_unit} {proc_note} (HUD agent still polishing; not edited)")
+    else:
+        warn("services/hud", f"unit not installed is-active={act} unit_file_exists={hud_unit.exists()} {proc_note} (HUD agent still finishing; not edited)")
+
+    # watchdog timer
+    rc_a, act, _ = systemctl("is-active", TIMER)
+    rc_e, ena, _ = systemctl("is-enabled", TIMER)
+    ev = f"is-active={act or '?'} is-enabled={ena or '?'}"
+    (ok if act == "active" and ena == "enabled" else fail)("services/watchdog.timer", ev)
+
+    # brain port 8765
+    try:
+        with socket.create_connection(("127.0.0.1", 8765), timeout=3):
+            ok("services/brain-port", "TCP 127.0.0.1:8765 reachable")
+    except OSError as e:
+        fail("services/brain-port", f"TCP 127.0.0.1:8765 unreachable: {e}")
+
+    # journal: latest listening line (current MainPID) with deepseek provider
+    # + decider=local, and parakeet local-audio note.
+    _, pid_s, _ = systemctl("show", "-p", "MainPID", "--value", "openskydive-brain.service")
+    mainpid = pid_s.strip()
+    rc, out, err = run(
+        ["journalctl", "--user", "-u", "openskydive-brain.service", "-n", "500", "--no-pager"],
+        timeout=30,
+    )
+    listen_all = [ln.strip() for ln in out.splitlines() if "listening on ws://127.0.0.1:8765" in ln]
+    listen_latest = listen_all[-1] if listen_all else ""
+    pid_tag = f"openskydive[{mainpid}]" if mainpid and mainpid != "0" else ""
+    listen_ok = (
+        bool(listen_latest)
+        and "provider=deepseek:deepseek-flash" in listen_latest
+        and "decider=local" in listen_latest
+        and (not pid_tag or pid_tag in listen_latest)
+    )
+    parakeet_all = [ln.strip() for ln in out.splitlines()
+                    if "parakeet:v3" in ln and "audio stays on this computer" in ln]
+    parakeet_latest = parakeet_all[-1] if parakeet_all else ""
+    parakeet_ok = bool(parakeet_latest) and (not pid_tag or pid_tag in parakeet_latest)
+    if rc == 0 and listen_ok and parakeet_ok:
+        l0 = listen_latest.split("openskydive[", 1)[-1] if "openskydive[" in listen_latest else listen_latest
+        p0 = parakeet_latest.split("openskydive[", 1)[-1] if "openskydive[" in parakeet_latest else parakeet_latest
+        ok("services/journal", f"MainPID={mainpid} listening=[{l0}] parakeet=[{p0}]")
+    else:
+        missing = []
+        if rc != 0:
+            missing.append("journalctl failed")
+        if not listen_latest:
+            missing.append("no listening line")
+        elif not listen_ok:
+            missing.append(f"latest listening line not provider=deepseek:deepseek-flash decider=local for MainPID={mainpid}: [{listen_latest.split('openskydive[', 1)[-1]}]")
+        if not parakeet_ok:
+            missing.append("latest parakeet:v3 local-audio note missing or from old PID")
+        fail("services/journal", "; ".join(missing) + f"; journal_rc={rc}")
+
+
+# ---------------------------------------------------------------- hotkey
+def check_hotkey():
+    text = KGLOBAL.read_text(errors="replace") if KGLOBAL.exists() else ""
+    m_start = re.search(r"^openskydive-start=([^\r\n]*)", text, re.M)
+    m_stop = re.search(r"^openskydive-stop=([^\r\n]*)", text, re.M)
+    start_val = m_start.group(1).split(",")[0].strip() if m_start else None
+    stop_val = m_stop.group(1).split(",")[0].strip() if m_stop else None
+    ok_start = bool(m_start) and start_val == "Ctrl+Space"
+    ok_stop = bool(m_stop) and stop_val == "Ctrl+Esc"
+    ev = f"openskydive-start={start_val!r} openskydive-stop={stop_val!r} in {KGLOBAL}"
+    (ok if ok_start and ok_stop else fail)("hotkey/kglobalshortcutsrc", ev)
+
+    log = HOTKEY_LOG.read_text(errors="replace") if HOTKEY_LOG.exists() else ""
+    reg_lines = [ln.strip() for ln in log.splitlines() if "registered app id" in ln]
+    bound_lines = [ln.strip() for ln in log.splitlines() if "bound shortcuts:" in ln]
+    ready_lines = [ln.strip() for ln in log.splitlines() if "[skydive-hotkey] ready:" in ln]
+    reg_ok = bool(reg_lines) and reg_lines[-1].endswith("ai.openskydive.App")
+    trig = ""
+    if bound_lines:
+        m = re.search(r"trigger_description':\s*'([^']*)'", bound_lines[-1])
+        trig = m.group(1).strip() if m else ""
+    if reg_ok and trig and ready_lines:
+        ok("hotkey/log", f"app_id_line=[{reg_lines[-1]}] trigger_description={trig!r} ready=[{ready_lines[-1]}]")
+    else:
+        fail("hotkey/log", f"registered_ok={reg_ok} last_registered={tail(chr(10).join(reg_lines))} "
+                           f"trigger_description={trig!r} bound_line=[{tail(chr(10).join(bound_lines))}] "
+                           f"ready_present={bool(ready_lines)}")
+
+
+# ---------------------------------------------------------------- config
+def check_config():
+    text = CONFIG_TOML.read_text(errors="replace") if CONFIG_TOML.exists() else ""
+    checks = {
+        "provider": re.search(r'^\s*provider\s*=\s*"deepseek:[^"]+"', text, re.M),
+        "decider": re.search(r'^\s*decider\s*=\s*"local"', text, re.M),
+        "stt": re.search(r'^\s*stt\s*=\s*"parakeet:v3"', text, re.M),
+    }
+    missing = [k for k, v in checks.items() if not v]
+    matched = []
+    for ln in text.splitlines():
+        if re.match(r'^\s*(provider|decider|stt)\s*=', ln):
+            matched.append(ln.split("#")[0].strip())
+    if not missing:
+        ok("config/toml", f"{CONFIG_TOML}: " + "; ".join(matched))
+    else:
+        fail("config/toml", f"{CONFIG_TOML} missing/wrong: {missing}; found: " + "; ".join(matched))
+
+    # DeepSeek key env file: exists, chmod 600, DEEPSEEK_API_KEY non-empty (never print value)
+    if CONFIG_ENV.exists():
+        mode = oct(CONFIG_ENV.stat().st_mode & 0o777)
+        key_val = ""
+        try:
+            for ln in CONFIG_ENV.read_text(errors="replace").splitlines():
+                m = re.match(r"^\s*(?:export\s+)?DEEPSEEK_API_KEY\s*=\s*(.*)$", ln)
+                if m:
+                    key_val = m.group(1).strip().strip('"').strip("'")
+        except OSError:
+            pass
+        key_nonempty = len(key_val) > 0
+        if mode == "0o600" and key_nonempty:
+            ok("config/deepseek-env", f"{CONFIG_ENV} mode={mode} DEEPSEEK_API_KEY=set (len={len(key_val)}, value redacted)")
+        else:
+            fail("config/deepseek-env", f"{CONFIG_ENV} mode={mode} (need 0o600) DEEPSEEK_API_KEY_nonempty={key_nonempty}")
+    else:
+        fail("config/deepseek-env", f"{CONFIG_ENV} missing")
+
+    # brain unit loads env file
+    unit_text = BRAIN_UNIT.read_text(errors="replace") if BRAIN_UNIT.exists() else ""
+    env_line = next((ln.strip() for ln in unit_text.splitlines() if "EnvironmentFile" in ln), "")
+    if env_line and f"EnvironmentFile=-{CONFIG_ENV}" in env_line:
+        ok("config/brain-envfile", f"{BRAIN_UNIT}: {env_line}")
+    else:
+        fail("config/brain-envfile", f"{BRAIN_UNIT} missing EnvironmentFile=-{CONFIG_ENV}; found=[{env_line}]")
+
+    # codex CLI (optional info now that provider is deepseek)
+    codex = shutil.which("codex")
+    via = "PATH"
+    if not codex:
+        cand = HOME / ".npm-global/bin/codex"
+        if cand.exists():
+            codex = str(cand)
+            via = "~/.npm-global/bin (PATH in interactive .bashrc)"
+    if not codex:
+        warn("config/codex-cli (optional)", "codex not found on PATH or ~/.npm-global/bin/codex (optional: provider is deepseek)")
+    else:
+        rc, out, err = run([codex, "login", "status"], timeout=30)
+        msg = tail(out + "\n" + err)
+        if rc == 0 and "logged in" in (out + err).lower():
+            ok("config/codex-cli (optional)", f"{codex} ({via}); `codex login status` rc=0: {msg} (optional info; provider is deepseek)")
+        else:
+            warn("config/codex-cli (optional)", f"{codex} present but `codex login status` rc={rc}: {msg} (optional info; provider is deepseek)")
+
+    # parakeet model dir
+    model_root = OPEN_SKYDIVE_DIR / "models"
+    dirs = []
+    if model_root.is_dir():
+        for p in sorted(model_root.iterdir()):
+            if p.is_dir() and "parakeet" in p.name.lower() and "v3" in p.name.lower():
+                files = sorted(f.name for f in p.iterdir()) if p.is_dir() else []
+                dirs.append((p, files))
+    if dirs:
+        p, files = dirs[-1]
+        ok("config/parakeet-model", f"{p} ({len(files)} files: {', '.join(files[:4])}{'...' if len(files) > 4 else ''})")
+    else:
+        fail("config/parakeet-model", f"no parakeet*v3 dir under {model_root} (exists={model_root.exists()})")
+
+
+# ---------------------------------------------------------------- toolchain
+def check_toolchain():
+    if not (BIN.exists() and os.access(BIN, os.X_OK)):
+        fail("toolchain/release-binary", f"{BIN} missing or not executable")
+    else:
+        bin_mtime = BIN.stat().st_mtime
+        srcs = []
+        for d in (CLIENTS / "linux/src", CLIENTS / "core/src"):
+            if d.is_dir():
+                srcs.extend(d.rglob("*.rs"))
+        newest = max(srcs, key=lambda p: p.stat().st_mtime) if srcs else None
+        if newest is None:
+            fail("toolchain/release-binary", f"no source files found under clients/linux/src or clients/core/src")
+        else:
+            new_mtime = newest.stat().st_mtime
+            if new_mtime > bin_mtime:
+                fail("toolchain/release-binary",
+                     f"rebuild needed: newest source {newest.relative_to(REPO)} "
+                     f"({time.strftime('%H:%M:%S', time.localtime(new_mtime))}) is newer than binary "
+                     f"({time.strftime('%H:%M:%S', time.localtime(bin_mtime))})")
+            else:
+                ok("toolchain/release-binary",
+                   f"{BIN} ({time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(bin_mtime))}, "
+                   f"{BIN.stat().st_size} bytes) newer than newest source "
+                   f"{newest.relative_to(REPO)} ({time.strftime('%H:%M:%S', time.localtime(new_mtime))})")
+
+    cargo = shutil.which("cargo") or str(HOME / ".cargo/bin/cargo")
+    tests = [
+        ("toolchain/cargo-test-core",
+         [cargo, "test", "--locked", "--manifest-path", str(CLIENTS / "Cargo.toml"),
+          "-p", "openskydive-client-core", "--lib", "-q"]),
+        ("toolchain/cargo-test-linux",
+         [cargo, "test", "--locked", "--manifest-path", str(CLIENTS / "Cargo.toml"),
+          "-p", "openskydive-linux", "--lib", "--features", "pipewire", "-q"]),
+    ]
+    for name, cmd in tests:
+        t0 = time.time()
+        rc, out, err = run(cmd, timeout=420, cwd=REPO)
+        dur = time.time() - t0
+        lines = [ln.strip() for ln in (out + "\n" + err).splitlines() if ln.strip()]
+        summary = [ln for ln in lines if "test result:" in ln]
+        if rc == 0:
+            ok(name, f"rc=0 ({dur:.1f}s) " + (" | ".join(summary[-2:]) if summary else tail("\n".join(lines), 2)))
+        else:
+            fail(name, f"rc={rc} ({dur:.1f}s): " + tail("\n".join(lines), 6))
+
+    venv_py = REPO / ".venv/bin/python"
+    if not venv_py.exists():
+        fail("toolchain/pytest", f"{venv_py} missing")
+    else:
+        cmd = [str(venv_py), "-m", "pytest",
+               "tests/test_chatgpt_provider.py", "tests/test_server.py", "-q"]
+        t0 = time.time()
+        rc, out, err = run(cmd, timeout=300, cwd=REPO)
+        dur = time.time() - t0
+        lines = [ln.strip() for ln in (out + "\n" + err).splitlines() if ln.strip()]
+        summary = [ln for ln in lines if "passed" in ln or "failed" in ln or "error" in ln.lower()]
+        if rc == 0:
+            if summary:
+                ev = tail("\n".join(summary), 2)
+            else:
+                # pyproject addopts is already "-q"; an extra CLI -q makes pytest -qq,
+                # which omits the "N passed" summary and prints only progress dots.
+                dots = sum(ln.split("[")[0].count(".") for ln in lines)
+                ev = f"{dots} tests passed (progress dots; pytest -qq omits summary line)"
+            ok("toolchain/pytest", f"rc=0 ({dur:.1f}s) " + ev)
+        else:
+            fail("toolchain/pytest", f"rc={rc} ({dur:.1f}s): " + tail("\n".join(lines), 6))
+
+
+# ---------------------------------------------------------------- audio
+def check_audio():
+    try:
+        p = subprocess.run(
+            ["timeout", "1", "arecord", "-q", "-D", "default", "-f", "S16_LE",
+             "-r", "24000", "-c", "1", "-t", "raw"],
+            capture_output=True, timeout=10,
+        )
+        nbytes = len(p.stdout)
+        if nbytes > 10000:
+            ok("audio/arecord", f"captured {nbytes} bytes in 1s (24kHz mono S16_LE default) threshold>10000")
+        else:
+            fail("audio/arecord", f"captured only {nbytes} bytes in 1s (threshold>10000) rc={p.returncode} err={p.stderr.decode(errors='replace').strip()[:200]}")
+    except Exception as e:
+        fail("audio/arecord", f"error: {e}")
+
+    rc, out, err = run(["espeak-ng", "--version"], timeout=15)
+    ver = tail(out + "\n" + err)
+    if rc == 0 and "eSpeak" in (out + err):
+        ok("audio/espeak-ng", ver)
+    else:
+        fail("audio/espeak-ng", f"rc={rc}: {ver}")
+
+
+# ---------------------------------------------------------------- opencode
+def check_opencode():
+    rc, out, err = run(["opencode", "mcp", "list"], timeout=90)
+    text = out + "\n" + err
+    m_open = re.search(r"^.*openskydive\b.*$", text, re.M)
+    m_rea = re.search(r"^.*\brea\b.*$", text, re.M)
+    open_ok = bool(m_open) and "connected" in m_open.group(0).lower() and "error" not in m_open.group(0).lower()
+    rea_ok = bool(m_rea) and "connected" in m_rea.group(0).lower() and "error" not in m_rea.group(0).lower()
+    ev = f"rc={rc}; " + " | ".join(x.strip() for x in (m_open.group(0), m_rea.group(0)) if x) if (m_open or m_rea) else f"rc={rc}; {tail(text, 3)}"
+    (ok if rc == 0 and open_ok and rea_ok else fail)("opencode/mcp", ev)
+
+    if TUI_PLUGIN.is_file():
+        cli_json = HOME / ".config/opencode/cli.json"
+        listed = False
+        if cli_json.exists():
+            try:
+                listed = any("skydive-tui" in str(x) for x in json.loads(cli_json.read_text()).get("plugins", []))
+            except Exception:
+                listed = False
+        ok("opencode/tui-plugin", f"{TUI_PLUGIN} exists ({TUI_PLUGIN.stat().st_size} bytes); listed_in_cli.json={listed}")
+    else:
+        fail("opencode/tui-plugin", f"{TUI_PLUGIN} missing")
+
+    # Node simulation with temp HOME + temp voice-status.json
+    tmp_parent = "/tmp/opencode" if os.path.isdir("/tmp/opencode") else None
+    tmp = Path(tempfile.mkdtemp(prefix="skydive-tui-sim-", dir=tmp_parent))
+    try:
+        (tmp / ".openskydive").mkdir(parents=True)
+        js = tmp / "sim.mjs"
+        js.write_text(r'''
+import { createRequire } from "module";
+import { pathToFileURL } from "url";
+import fs from "fs";
+import path from "path";
+globalThis.require = createRequire(import.meta.url);
+const home = process.env.HOME;
+const status = path.join(home, ".openskydive", "voice-status.json");
+fs.writeFileSync(status, JSON.stringify({seq: 1, state: "listening", heard: null, said: null, error: null}));
+const { default: plugin } = await import(pathToFileURL(process.env.TUI_JS).href);
+const toasts = [];
+const ctx = { ui: { toast: { show: (o) => toasts.push(o) } } };
+const dispose = plugin.setup(ctx);
+await new Promise(r => setTimeout(r, 350));
+fs.writeFileSync(status, JSON.stringify({seq: 2, state: "working", heard: "打开设置", said: null, error: null}));
+await new Promise(r => setTimeout(r, 500));
+fs.writeFileSync(status, JSON.stringify({seq: 3, state: "listening", heard: "打开设置", said: "好的", error: null}));
+await new Promise(r => setTimeout(r, 500));
+if (typeof dispose === "function") dispose();
+const heardToast = toasts.find(t => String(t.message).includes("✓ 收到: 打开设置"));
+console.log(JSON.stringify({toasts: toasts.map(t => t.message), heard_toast: heardToast || null}));
+process.exit(heardToast ? 0 : 1);
+''')
+        env = dict(os.environ)
+        env["HOME"] = str(tmp)
+        env["TUI_JS"] = str(TUI_PLUGIN)
+        rc, out, err = run(["node", str(js)], timeout=30, env=env)
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        parsed = None
+        if lines:
+            try:
+                parsed = json.loads(lines[-1])
+            except Exception:
+                parsed = None
+        if rc == 0 and parsed and parsed.get("heard_toast"):
+            ok("opencode/tui-sim", f"node simulation rc=0; toasts={parsed['toasts']}")
+        else:
+            fail("opencode/tui-sim", f"rc={rc}; stdout={tail(out + err, 4)}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- evidence
+def check_evidence():
+    runs = sorted(glob.glob(str(REPO / "runs/*.jsonl")))
+    if runs:
+        nonempty = [p for p in runs if os.path.getsize(p) > 0]
+        latest = max(runs, key=os.path.getmtime)
+        ok("evidence/runs-jsonl",
+           f"{len(runs)} jsonl files ({len(nonempty)} non-empty); latest={os.path.basename(latest)} "
+           f"({os.path.getsize(latest)} bytes, {time.strftime('%H:%M:%S', time.localtime(os.path.getmtime(latest)))})")
+    else:
+        fail("evidence/runs-jsonl", f"no *.jsonl in {REPO / 'runs'}")
+
+    if VOICE_STATUS.exists():
+        try:
+            doc = json.loads(VOICE_STATUS.read_text())
+            if isinstance(doc, dict) and "seq" in doc and "state" in doc:
+                compact = json.dumps(doc, ensure_ascii=False)
+                ok("evidence/voice-status", f"{VOICE_STATUS}: {compact[:260]}{'...' if len(compact) > 260 else ''}")
+            else:
+                fail("evidence/voice-status", f"{VOICE_STATUS} parsed but missing seq/state: {str(doc)[:200]}")
+        except Exception as e:
+            fail("evidence/voice-status", f"{VOICE_STATUS} invalid JSON: {e}")
+    else:
+        fail("evidence/voice-status", f"{VOICE_STATUS} missing")
+
+    helper = CLIENTS / "linux/draw_overlay.py"
+    if helper.exists():
+        tmp_parent = "/tmp/opencode" if os.path.isdir("/tmp/opencode") else None
+        cfile = os.path.join(tmp_parent or tempfile.gettempdir(), f"draw_overlay_accept_{os.getpid()}.pyc")
+        try:
+            py_compile.compile(str(helper), cfile=cfile, doraise=True)
+            ok("evidence/draw-overlay", f"{helper} py_compile ok ({helper.stat().st_size} bytes); runtime copy "
+                                       f"~/.openskydive/draw-overlay.py exists={(OPEN_SKYDIVE_DIR / 'draw-overlay.py').exists()}")
+        except Exception as e:
+            fail("evidence/draw-overlay", f"{helper} py_compile failed: {e}")
+        finally:
+            try:
+                os.remove(cfile)
+            except OSError:
+                pass
+    else:
+        fail("evidence/draw-overlay", f"{helper} missing")
+
+
+# ---------------------------------------------------------------- watchdog
+def check_watchdog():
+    before_text = WATCHDOG_LOG.read_text(errors="replace") if WATCHDOG_LOG.exists() else ""
+    before_failed = len(re.findall(r"FAILED", before_text))
+    before_lines = before_text.count("\n")
+    rc, out, err = run([str(WATCHDOG)], timeout=90)
+    after_text = WATCHDOG_LOG.read_text(errors="replace") if WATCHDOG_LOG.exists() else ""
+    after_failed = len(re.findall(r"FAILED", after_text))
+    after_lines = after_text.count("\n")
+    new_text = "\n".join(after_text.splitlines()[before_lines:]) if after_lines > before_lines else ""
+    if rc == 0 and after_failed == before_failed:
+        ok("watchdog/run", f"rc=0; FAILED lines before={before_failed} after={after_failed}; "
+                           f"new log lines={new_text.strip() or '(none)'}")
+    else:
+        fail("watchdog/run", f"rc={rc}; FAILED lines before={before_failed} after={after_failed}; "
+                             f"new log lines={new_text.strip() or '(none)'}; stderr={tail(err)}")
+
+    rc, out, err = run(["systemctl", "--user", "list-timers", TIMER, "--no-pager"], timeout=20)
+    timer_line = next((ln.strip() for ln in out.splitlines() if TIMER in ln), "")
+    has_next = bool(timer_line) and "n/a" not in timer_line
+    if rc == 0 and timer_line and has_next:
+        ok("watchdog/timer-next", timer_line)
+    else:
+        fail("watchdog/timer-next", f"rc={rc}; line=[{timer_line}] output={tail(out + err, 3)}")
+
+
+# ---------------------------------------------------------------- self-heal
+def check_self_heal():
+    rc, restart, _ = run(["systemctl", "--user", "show", "-p", "Restart", "--value", "openskydive-hotkey.service"], timeout=20)
+    rc_b, restart_b, _ = run(["systemctl", "--user", "show", "-p", "Restart", "--value", "openskydive-brain.service"], timeout=20)
+    rc_t, timer_act, _ = systemctl("is-active", TIMER)
+    if restart.strip() == "on-failure" and timer_act == "active":
+        ok("selfheal/restart-policy",
+           f"hotkey Restart={restart.strip()} brain Restart={restart_b.strip() or '?'} {TIMER}={timer_act}")
+    else:
+        fail("selfheal/restart-policy",
+             f"hotkey Restart={restart.strip() or '?'} (rc={rc}) {TIMER}={timer_act or '?'} (rc={rc_t})")
+
+    hud_unit = HOME / ".config/systemd/user/openskydive-hud.service"
+    rc_cat, _, _ = systemctl("cat", "openskydive-hud.service")
+    installed = rc_cat == 0 or hud_unit.exists()
+    if not installed:
+        warn("selfheal/hud-recovery", f"openskydive-hud.service not installed (unit_file={hud_unit.exists()}); recovery start skipped")
+        return
+    rc_a, act, _ = systemctl("is-active", "openskydive-hud.service")
+    if act == "active":
+        ok("selfheal/hud-recovery", "openskydive-hud.service already active (no start needed)")
+        return
+    # inactive + unit present: prove watchdog recovery by starting it once
+    rc_s, out_s, err_s = systemctl("start", "openskydive-hud.service")
+    time.sleep(2)
+    rc_a2, act2, _ = systemctl("is-active", "openskydive-hud.service")
+    if rc_s == 0 and act2 == "active":
+        ok("selfheal/hud-recovery", f"started inactive openskydive-hud.service -> is-active=active (was {act})")
+    elif rc_s == 0 and act2 != "active":
+        # HUD script is still being polished by another agent and may exit cleanly
+        # (no wall-clock display in the user manager env). Report WARN, don't edit it.
+        _, res, _ = systemctl("show", "-p", "Result", "--value", "openskydive-hud.service")
+        _, code, _ = systemctl("show", "-p", "ExecMainStatus", "--value", "openskydive-hud.service")
+        if res.strip() == "success" or code.strip() == "0":
+            warn("selfheal/hud-recovery",
+                 f"was {act}; `systemctl --user start` rc=0 -> now {act2} (Result={res.strip()} ExecMainStatus={code.strip()}; "
+                 f"HUD script exited cleanly, in-flux while HUD agent finishes; not edited)")
+        else:
+            fail("selfheal/hud-recovery", f"was {act}; start rc={rc_s} -> now {act2}; Result={res.strip()} status={code.strip()}")
+    else:
+        fail("selfheal/hud-recovery", f"was {act}; `systemctl --user start` rc={rc_s} -> now {act2}; {tail(err_s + out_s)}")
+
+
+def main():
+    print(f"OpenSkydive acceptance @ {time.strftime('%Y-%m-%d %H:%M:%S %Z')}")
+    print(f"HOME={HOME} REPO={REPO}")
+    print("-" * 72)
+    check_services()
+    check_hotkey()
+    check_config()
+    check_toolchain()
+    check_audio()
+    check_opencode()
+    check_evidence()
+    check_watchdog()
+    check_self_heal()
+    print("-" * 72)
+    n_pass = sum(1 for r in results if r[0] == "PASS")
+    n_warn = sum(1 for r in results if r[0] == "WARN")
+    n_fail = sum(1 for r in results if r[0] == "FAIL")
+    print(f"SUMMARY: {n_pass} PASS, {n_warn} WARN, {n_fail} FAIL (total {len(results)})")
+    if n_fail:
+        print("FAILED CHECKS: " + ", ".join(name for lvl, name, _ in results if lvl == "FAIL"))
+    return 1 if n_fail else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

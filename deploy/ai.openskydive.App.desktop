@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=OpenSkydive
+Comment=OpenSkydive voice and screen agent (Ctrl+Space to start, Ctrl+Esc to stop)
+Exec=/home/xxxyz/.local/bin/skydive-start
+NoDisplay=true
+Terminal=false
+Categories=Utility;

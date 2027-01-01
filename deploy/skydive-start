@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Start OpenSkydive on Linux: brain (WebSocket serve) + Rust client.
+#   skydive-start                 voice session: speak right away, tasks run in
+#                                 drive mode with auto-approval; Ctrl+Esc stops
+#   skydive-start [client args]   e.g. --mode dry-run --text "show me a dry run"
+set -euo pipefail
+
+ROOT="$HOME/open-skydive"
+VENV="$ROOT/.venv/bin"
+CLIENT="$ROOT/clients/target/release/openskydive-linux"
+LOGDIR="$HOME/.openskydive"
+mkdir -p "$LOGDIR"
+
+listening() { (exec 3<>/dev/tcp/127.0.0.1/8765) 2>/dev/null; }
+
+if ! listening; then
+  systemctl --user start openskydive-brain.service 2>/dev/null || true
+  for _ in $(seq 80); do listening && break; sleep 0.1; done
+  if ! listening; then
+    nohup "$VENV/openskydive" serve >>"$LOGDIR/serve.log" 2>&1 &
+    for _ in $(seq 80); do listening && break; sleep 0.1; done
+        listening || { echo "brain did not start; see $LOGDIR/serve.log" >&2; exit 1; }
+  fi
+fi
+
+if [ $# -eq 0 ]; then
+  set -- --voice --mode drive --consent-drive --auto-approve
+fi
+exec "$CLIENT" "$@"

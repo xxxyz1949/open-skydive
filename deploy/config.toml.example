@@ -1,0 +1,4 @@
+# OpenSkydive brain 配置（查找顺序: 默认 < 此文件 < ./openskydive.toml < 环境变量 < CLI 参数）
+provider = "deepseek:deepseek-flash"   # DeepSeek API (vision: reads screenshots)
+decider = "local"            # 离线安全检查器（无需 OPENAI_API_KEY）
+stt = "parakeet:v3"          # 本地语音转文字，音频不出机器

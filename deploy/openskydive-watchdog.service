@@ -1,0 +1,6 @@
+[Unit]
+Description=OpenSkydive watchdog (keep brain, hotkey and HUD running)
+
+[Service]
+Type=oneshot
+ExecStart=/home/xxxyz/.local/bin/skydive-watchdog

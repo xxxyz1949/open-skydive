@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# skydive-push: commit pending OpenSkydive work and push it to the GitHub fork
+# (xxxyz1949/open-skydive, branch main). Usage: skydive-push ["commit message"]
+set -euo pipefail
+cd "$HOME/open-skydive"
+git add -A -- . ':(exclude).ralph' ':(exclude)runs' 2>/dev/null || git add -A
+if ! git diff --cached --quiet; then
+  git commit -q -m "${1:-chore: sync local OpenSkydive patches}"
+  echo "committed: $(git log --oneline -1)"
+else
+  echo "nothing new to commit"
+fi
+git push fork main 2>&1 | tail -2
+git log --oneline -1 fork/main

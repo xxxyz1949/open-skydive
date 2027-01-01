@@ -1,0 +1,229 @@
+#!/usr/bin/python3
+"""skydive-hotkey: holds the Ctrl+Space global shortcut through the
+XDG GlobalShortcuts portal (Wayland/KDE).
+
+Press Ctrl+Space:
+  - no OpenSkydive voice session running -> start ~/.local/bin/skydive-start
+  - a voice session is running -> nothing to start; just talk. The session
+    keeps listening (VAD) and re-arms after every task; Ctrl+Esc stops it.
+
+Logs to stderr (systemd user journal: journalctl --user -u openskydive-hotkey).
+"""
+import os
+import subprocess
+import sys
+
+from gi.repository import Gio, GLib
+
+BUS = "org.freedesktop.portal.Desktop"
+OBJ = "/org/freedesktop/portal/desktop"
+PORTAL = "org.freedesktop.portal"
+GS = "org.freedesktop.portal.GlobalShortcuts"
+SC_ID = "openskydive-start"
+SC_DESC = "Start OpenSkydive (voice + screen + control)"
+TRIGGER = "CTRL+space"
+HOME = os.path.expanduser("~")
+RUN_DIR = os.path.join(HOME, ".openskydive")
+CLIENT_PID = os.path.join(RUN_DIR, "client.pid")
+DAEMON_PID = os.path.join(RUN_DIR, "hotkey.pid")
+START = os.path.join(HOME, ".local", "bin", "skydive-start")
+LOG = os.path.join(RUN_DIR, "hotkey.log")
+
+
+def log(msg):
+    line = f"[skydive-hotkey] {msg}"
+    print(line, flush=True)
+    try:
+        os.makedirs(RUN_DIR, exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def already_running():
+    try:
+        pid = int(open(DAEMON_PID).read().strip())
+    except (OSError, ValueError):
+        return False
+    if pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:
+        cmd = open(f"/proc/{pid}/cmdline", "rb").read()
+    except OSError:
+        return False
+    return b"skydive-hotkey" in cmd
+
+
+def client_running():
+    try:
+        pid = int(open(CLIENT_PID).read().strip())
+    except (OSError, ValueError):
+        return False
+    try:
+        cmd = open(f"/proc/{pid}/cmdline", "rb").read()
+    except OSError:
+        return False
+    return b"openskydive-linux" in cmd
+
+
+class Hotkey:
+    def __init__(self):
+        self.conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.sender = self.conn.get_unique_name()[1:].replace(".", "_")
+        self.n = 0
+        self.session = None
+        self.activated_sub = None
+
+    def register(self, app_id="ai.openskydive.App"):
+        """xDG Desktop Portal >= 1.21: a host app must claim an app id on the
+        D-Bus connection before any portal call (GlobalShortcuts needs one)."""
+        try:
+            self.conn.call_sync(
+                BUS, OBJ, "org.freedesktop.host.portal.Registry", "Register",
+                GLib.Variant("(sa{sv})", (app_id, {})),
+                None, Gio.DBusCallFlags.NONE, 5000, None)
+            log(f"registered app id {app_id}")
+        except Exception as e:  # noqa: BLE001
+            log(f"registry register failed: {e} (continuing)")
+
+    def token(self, prefix):
+        self.n += 1
+        return f"{prefix}{self.n}_{os.getpid()}"
+
+    def request(self, iface, method, make_params, timeout_ms=30000):
+        """Call a portal method and wait for its org.freedesktop.portal.Request.Response."""
+        handle_token = self.token("req")
+        req_path = f"{OBJ}/request/{self.sender}/{handle_token}"
+        box = {}
+        loop = GLib.MainLoop()
+
+        def on_response(_conn, _sender, _path, _iface, _signal, params):
+            box["response"], box["results"] = params.unpack()
+            loop.quit()
+
+        sub = self.conn.signal_subscribe(
+            BUS, f"{PORTAL}.Request", "Response", req_path, None,
+            Gio.DBusSignalFlags.NONE, on_response)
+        try:
+            self.conn.call_sync(
+                BUS, OBJ, iface, method, make_params(handle_token),
+                None, Gio.DBusCallFlags.NONE, timeout_ms, None)
+            loop.run()
+        finally:
+            self.conn.signal_unsubscribe(sub)
+        return box.get("response"), box.get("results") or {}
+
+    def create_session(self):
+        st = GLib.Variant
+
+        def params(tok):
+            return GLib.Variant("(a{sv})", ({
+                "handle_token": st("s", tok),
+                "session_handle_token": st("s", self.token("session")),
+            },))
+
+        rc, results = self.request(GS, "CreateSession", params)
+        if rc != 0:
+            raise RuntimeError(f"CreateSession response {rc}")
+        raw = results.get("session_handle")
+        if isinstance(raw, GLib.Variant):
+            raw = raw.unpack()
+        if not raw:
+            raise RuntimeError("CreateSession returned no session_handle")
+        return str(raw)
+
+    def bind(self, session):
+        st = GLib.Variant
+
+        def params(tok):
+            shortcuts = [(SC_ID, {
+                "description": st("s", SC_DESC),
+                "preferred_trigger": st("s", TRIGGER),
+            })]
+            return GLib.Variant(
+                "(oa(sa{sv})sa{sv})",
+                (GLib.Variant("o", session).unpack(), shortcuts, "",
+                 {"handle_token": st("s", tok)}),
+            )
+
+        # The compositor's confirmation dialog can stay open arbitrarily long.
+        rc, results = self.request(GS, "BindShortcuts", params, timeout_ms=2147483647)
+        if rc != 0:
+            raise RuntimeError(f"BindShortcuts response {rc}")
+        bound = results.get("shortcuts")
+        desc = []
+        if isinstance(bound, GLib.Variant):
+            bound = bound.unpack()
+        return bound
+
+    def on_activated(self, _conn, _sender, _path, _iface, _signal, params):
+        try:
+            handle, sc_id, _ts, _opts = params.unpack()
+        except Exception:  # noqa: BLE001
+            return
+        if sc_id != SC_ID:
+            return
+        if client_running():
+            fifo = os.path.join(RUN_DIR, "talk.fifo")
+            try:
+                fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                try:
+                    os.write(fd, b"toggle\n")
+                finally:
+                    os.close(fd)
+                log("Ctrl+Space: toggled listening (talk.fifo)")
+            except OSError as e:
+                log(f"Ctrl+Space: a voice session is already running; toggle failed: {e}")
+            return
+        log("Ctrl+Space: starting voice session")
+        env = dict(os.environ)
+        logf = open(LOG, "a")
+        subprocess.Popen(
+            [START], cwd=HOME, env=env, stdin=subprocess.DEVNULL,
+            stdout=logf, stderr=logf, start_new_session=True,
+        )
+
+    def arm(self):
+        try:
+            self.session = self.create_session()
+            bound = self.bind(self.session)
+            log(f"bound shortcuts: {bound}")
+        except Exception as e:  # noqa: BLE001
+            log(f"bind failed: {e}; retrying in 10 s")
+            GLib.timeout_add_seconds(10, self.retry)
+            return
+        if self.activated_sub is None:
+            self.activated_sub = self.conn.signal_subscribe(
+                BUS, GS, "Activated", OBJ, None,
+                Gio.DBusSignalFlags.NONE, self.on_activated)
+        log(f"ready: Ctrl+Space starts a voice session (trigger asked: {TRIGGER})")
+
+    def retry(self):
+        self.arm()
+        return False
+
+
+def main():
+    os.makedirs(RUN_DIR, exist_ok=True)
+    if already_running():
+        log("another skydive-hotkey is already running; exiting")
+        return 1
+    with open(DAEMON_PID, "w") as f:
+        f.write(str(os.getpid()))
+    hk = Hotkey()
+    hk.register()
+    hk.arm()
+    try:
+        GLib.MainLoop().run()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
