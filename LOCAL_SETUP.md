@@ -75,3 +75,27 @@ agent's spoken answer (`Skydive: ...`), errors and "正在听…".
 - Tests: `cargo test --locked --manifest-path clients/Cargo.toml
   -p openskydive-client-core --lib` and `-p openskydive-linux --lib
   --features pipewire`.
+
+## Streaming, Guide drawing, voice HUD (Skydive parity)
+
+- Streaming transcripts: the brain emits `live.transcript` `{role, text, final}`
+  while you speak (local parakeet, ~1 s partials). The client mirrors the
+  partial text to `voice-status.json` field `partial` and announces the final
+  transcript once (`heard`). The chatgpt: planner now streams text deltas, so
+  each complete command line executes immediately.
+- `voice_out` (media kind 3, PCM16 24 kHz mono): decoded in `clients/core`
+  and played by `clients/linux/src/player.rs` (pw-play → paplay → aplay).
+- Guide-mode drawing: the client advertises the `draw` capability;
+  draw commands (circle, arrow, highlight, box, label, step, card, text, pen,
+  marker, erase, clear, answer, `@id`, `#N` element refs) are rendered by the
+  transparent click-through GTK4 helper `~/.openskydive/draw-overlay.py`
+  driven by `~/.openskydive/draw.json`; each draw acks `observed.via=overlay`
+  and never posts input.
+- Voice HUD: `~/.local/bin/skydive-hud` (Gtk4/Adw, official Ferris art from
+  `~/.local/share/openskydive/hud/`, `SKYDIVE_HUD_MASCOT=gopher` switches to
+  the Go gopher) runs as `openskydive-hud.service`, polls voice-status.json
+  and shows state, `你: ...`, `Skydive: ...` and a stop button.
+- TTS: `say` lines are spoken with espeak-ng (`-v cmn` for CJK text, `-v en`
+  otherwise), fallback spd-say. Desktop notifications via notify-send.
+- Fork with these patches: https://github.com/xxxyz1949/open-skydive
+  (`~/.local/bin/skydive-push` commits and pushes to it).
