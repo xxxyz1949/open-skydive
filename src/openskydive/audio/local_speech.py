@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib.metadata
+import logging
 import os
 import shutil
 import sys
@@ -377,10 +378,27 @@ def _run(spec: str, pcm: bytes | None, rate: int = RATE, language_hint: str = ""
         return _model.transcribe(pcm, rate, language_hint) if pcm is not None else ""
 
 
-def preload(spec: str) -> None:
-    """Load the model in the background, so the first request does not wait."""
-    if problem(spec) is None:
-        threading.Thread(target=_run, args=(spec, None), name="speech-model", daemon=True).start()
+def preload(spec: str) -> bool:
+    """Load the model in the background, so the first request does not wait.
+
+    Best effort: never raises and a load failure is logged, not fatal to the
+    server. Returns True when a preload thread was started."""
+    if problem(spec) is not None:
+        return False
+
+    def load(spec_name: str) -> None:
+        t0 = time.perf_counter()
+        try:
+            _run(spec_name, None)
+        except Exception as exc:  # noqa: BLE001 - background warm-up is best effort
+            logging.getLogger(__name__).warning("speech model %s preload failed: %s", spec_name, exc)
+        else:
+            logging.getLogger(__name__).info(
+                "speech model %s preloaded in %.0f ms", spec_name, (time.perf_counter() - t0) * 1000
+            )
+
+    threading.Thread(target=load, args=(spec,), name="speech-model", daemon=True).start()
+    return True
 
 
 class LocalTranscription:

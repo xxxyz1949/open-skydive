@@ -1426,6 +1426,43 @@ def serve_notes(cfg: Config) -> list[str]:
     return notes
 
 
+def start_warmups(cfg: Config) -> list[str]:
+    """Start background warm-ups at serve boot. Never raises; returns log notes."""
+    notes: list[str] = []
+    try:
+        from .audio.local_speech import is_local, preload
+
+        if is_local(cfg.stt):
+            if preload(cfg.stt):
+                notes.append(f"preloading speech-to-text {cfg.stt} in the background")
+    except Exception as exc:  # noqa: BLE001 - warm-up must not stop the server
+        notes.append(f"speech-to-text warm-up skipped: {type(exc).__name__}: {exc}")
+    return notes
+
+
+async def _warm_http_provider(cfg: Config) -> bool:
+    """Prewarm the planner's pooled HTTP/TLS connection without spending tokens."""
+    if split_spec(cfg.provider)[0] != "deepseek" or not _vendor_has_key(cfg, cfg.provider):
+        return False
+    try:
+        from .providers import _http
+
+        return await _http.preconnect(cfg.base_url("deepseek"))
+    except Exception:  # noqa: BLE001 - network warm-up is best effort
+        return False
+
+
+async def _serve_with_warmups(host: str, port: int, cfg: Config) -> None:
+    from .server import serve
+
+    warm = asyncio.create_task(_warm_http_provider(cfg))
+    try:
+        await serve(host, port, cfg)
+    finally:
+        warm.cancel()
+        await asyncio.gather(warm, return_exceptions=True)
+
+
 def interpreter_line(executable: str | None = None, prefix: str | None = None, base_prefix: str | None = None) -> str:
     """One startup line naming the Python that runs this brain, so a log shows
     whether the app used its bundled runtime, a venv, or another Python."""
@@ -1465,13 +1502,13 @@ def exit_with_app(stdin=None) -> None:
 
 
 def cmd_serve(args):
-    from .server import serve
-
     cfg = _config_from_args(args)
     if getattr(args, "runs_dir", None):
         cfg.log_sessions = True
     print(interpreter_line(), flush=True)
     for note in serve_notes(cfg):
+        print(f"note: {note}", flush=True)
+    for note in start_warmups(cfg):
         print(f"note: {note}", flush=True)
     if os.environ.get("OPENSKYDIVE_EXIT_WITH_APP") == "1":
         exit_with_app()
@@ -1492,7 +1529,7 @@ def cmd_serve(args):
         flush=True,
     )
     try:
-        asyncio.run(serve(args.host, args.port, cfg))
+        asyncio.run(_serve_with_warmups(args.host, args.port, cfg))
     except OSError as exc:
         # 48 on macOS, 98 on Linux; Windows sockets report WSAEADDRINUSE (10048).
         # Where WSAEADDRINUSE does not exist, fall back to EADDRINUSE, not None: an

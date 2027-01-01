@@ -129,6 +129,26 @@ async def sse_json(
                 yield event
 
 
+async def preconnect(base_url: str, timeout: float = 5.0) -> bool:
+    """Warm a pooled TCP/TLS connection to `base_url`'s origin with a bare HEAD.
+
+    The request carries no credentials, query, or user data and costs no model
+    tokens; a 401/404 still leaves the connection in the pool. Best effort:
+    returns True when an HTTP response arrived, False on any error.
+    """
+    try:
+        target = httpx.URL(base_url)
+        if target.scheme not in ("http", "https") or not target.host:
+            return False
+        url = f"{target.scheme}://{target.netloc.decode('ascii')}/"
+        c = client(base_url)
+        resp = await c.request("HEAD", url, timeout=httpx.Timeout(timeout))
+        await resp.aclose()
+        return True
+    except Exception:
+        return False
+
+
 async def post_json(
     url: str, *, headers: dict[str, str], payload: dict[str, Any], base_url: str = "", timeout: float | None = None
 ) -> dict[str, Any]:

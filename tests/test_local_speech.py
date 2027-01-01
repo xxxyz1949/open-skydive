@@ -3,6 +3,7 @@
 import asyncio
 import array
 import hashlib
+import logging
 import signal
 import sys
 import types
@@ -302,6 +303,29 @@ def test_run_reuses_loaded_model_and_preload_only_starts_when_ready(monkeypatch)
     monkeypatch.setattr(speech, "problem", lambda _spec: "not ready")
     speech.preload("test:model")
     assert loaded == ["test:model", "test:model"]
+
+
+def test_preload_returns_false_when_not_ready_and_swallows_load_errors(monkeypatch, caplog):
+    monkeypatch.setattr(speech, "problem", lambda _spec: "not ready")
+    assert speech.preload("test:model") is False
+
+    class Thread:
+        def __init__(self, **kw):
+            self.kw = kw
+
+        def start(self):
+            self.kw["target"](*self.kw["args"])
+
+    def boom(_spec):
+        raise RuntimeError("bad model")
+
+    monkeypatch.setattr(speech, "problem", lambda _spec: None)
+    monkeypatch.setattr(speech, "Model", boom)
+    monkeypatch.setattr(speech, "_model", None)
+    monkeypatch.setattr(speech.threading, "Thread", Thread)
+    with caplog.at_level(logging.WARNING, logger=speech.__name__):
+        assert speech.preload("test:model") is True
+    assert "preload failed" in caplog.text and "bad model" in caplog.text
 
 
 def test_run_reports_unavailable_model(monkeypatch):
